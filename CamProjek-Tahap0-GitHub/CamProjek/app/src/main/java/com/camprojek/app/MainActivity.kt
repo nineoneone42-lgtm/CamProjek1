@@ -13,6 +13,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Bundle
 import android.os.CountDownTimer
@@ -34,6 +35,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -581,9 +583,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     )
                 )
                 .build()
-            val vc = VideoCapture.Builder(recorder)
-                .setVideoStabilizationEnabled(stabilizationOn)
-                .build()
+            val vcBuilder = VideoCapture.Builder(recorder)
+            if (stabilizationOn) {
+                Camera2Interop.Extender(vcBuilder).setCaptureRequestOption(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                )
+            }
+            val vc = vcBuilder.build()
             newVideoCapture = vc
             useCases.add(vc)
         } else {
