@@ -576,8 +576,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 qualityChosen = if (qualityOptions.contains(Quality.FHD)) Quality.FHD else qualityOptions.last()
             }
 
+            val targetBitrate = when (qualityChosen) {
+                Quality.UHD -> 40_000_000
+                Quality.FHD -> 14_000_000
+                else -> 7_000_000
+            }
             val recorder = Recorder.Builder()
                 .setAspectRatio(AspectRatio.RATIO_16_9)
+                .setTargetVideoEncodingBitRate(targetBitrate)
                 .setQualitySelector(
                     QualitySelector.from(
                         qualityChosen,
@@ -956,9 +962,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     Toast.makeText(this, "Encoder gagal, mencoba lagi tanpa suara", Toast.LENGTH_SHORT).show()
                     startRecording(allowAudio = false)
                 } else if (event.hasError()) {
+                    audioRetried = false
+                    val detail = "kode ${event.error}, penyebab: " +
+                        (event.cause?.let { it.javaClass.simpleName + ": " + it.message } ?: "tidak ada") +
+                        ", kualitas: ${qualityName(qualityChosen)}, stabil: $stabilizationOn" +
+                        ", ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} Android ${android.os.Build.VERSION.RELEASE}"
+                    try {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("error video", detail))
+                    } catch (_: Exception) {
+                    }
                     Toast.makeText(
                         this,
-                        "Perekaman berhenti dengan masalah (kode ${event.error})",
+                        "Perekaman berhenti ($detail). Teks error sudah disalin, tempel ke chat.",
                         Toast.LENGTH_LONG
                     ).show()
                 } else {
