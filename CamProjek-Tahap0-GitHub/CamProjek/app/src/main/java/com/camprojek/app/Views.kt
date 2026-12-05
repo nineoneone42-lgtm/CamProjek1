@@ -104,8 +104,21 @@ class FocusRingView(context: Context) : View(context) {
     }
 }
 
-/** Tombol rana bulat putih ala iPhone. */
+/** Tombol rana: putih (foto), merah (video siap), kotak merah (sedang merekam). */
 class ShutterView(context: Context) : View(context) {
+
+    companion object {
+        const val PHOTO = 0
+        const val VIDEO = 1
+        const val RECORDING = 2
+    }
+
+    var state: Int = PHOTO
+        set(value) {
+            field = value
+            invalidate()
+        }
+
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         color = Color.WHITE
@@ -127,7 +140,20 @@ class ShutterView(context: Context) : View(context) {
         val r = minOf(width, height) / 2f
         ring.strokeWidth = r * 0.08f
         canvas.drawCircle(cx, cy, r - ring.strokeWidth / 2f, ring)
-        fill.color = if (isPressed) 0xFFBBBBBB.toInt() else Color.WHITE
-        canvas.drawCircle(cx, cy, r * 0.78f, fill)
+        when (state) {
+            RECORDING -> {
+                fill.color = 0xFFE5322D.toInt()
+                val s = r * 0.36f
+                canvas.drawRoundRect(cx - s, cy - s, cx + s, cy + s, s * 0.3f, s * 0.3f, fill)
+            }
+            VIDEO -> {
+                fill.color = if (isPressed) 0xFFB02420.toInt() else 0xFFE5322D.toInt()
+                canvas.drawCircle(cx, cy, r * 0.78f, fill)
+            }
+            else -> {
+                fill.color = if (isPressed) 0xFFBBBBBB.toInt() else Color.WHITE
+                canvas.drawCircle(cx, cy, r * 0.78f, fill)
+            }
+        }
     }
 }

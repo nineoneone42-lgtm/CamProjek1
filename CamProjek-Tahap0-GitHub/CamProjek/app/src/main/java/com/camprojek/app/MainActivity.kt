@@ -17,6 +17,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.CountDownTimer
 import android.provider.MediaStore
+import android.util.Size
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -41,8 +42,17 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCase
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
@@ -60,15 +70,18 @@ import kotlin.math.min
 private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 private val YELLOW = 0xFFFFD60A.toInt()
+private val RED = 0xFFE5322D.toInt()
 
 /**
- * Cam Projek - Tahap 1.
- * Preview, foto JPEG dengan grading "natural ala iPhone", grid, level, timer,
- * fokus ketuk / tahan, zoom, flash, dan ganti kamera depan-belakang.
+ * Cam Projek - Tahap 2.
+ * Foto (grading "natural ala iPhone") dan video (jeda, kualitas, stabilisasi, senter),
+ * grid, level, timer, fokus ketuk / tahan, zoom, dan ganti kamera depan-belakang.
  */
 class MainActivity : ComponentActivity(), SensorEventListener {
 
     // ---- tampilan ----
+    private lateinit var previewFrame: FrameLayout
+    private lateinit var bottomBar: FrameLayout
     private lateinit var previewView: PreviewView
     private lateinit var gridOverlay: GridOverlayView
     private lateinit var levelView: LevelView
@@ -77,17 +90,26 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var timerButton: TextView
     private lateinit var gridButton: TextView
     private lateinit var gradeButton: TextView
+    private lateinit var qualityButton: TextView
+    private lateinit var stabButton: TextView
+    private lateinit var modePhoto: TextView
+    private lateinit var modeVideo: TextView
+    private lateinit var sideButton: TextView
     private lateinit var zoomLabel: TextView
     private lateinit var countdownText: TextView
     private lateinit var lockLabel: TextView
     private lateinit var statusLabel: TextView
+    private lateinit var recTimer: TextView
     private lateinit var thumbnail: ImageView
     private lateinit var shutter: ShutterView
+    private var photoPreviewHeight = 0
 
     // ---- kamera ----
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var recording: Recording? = null
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var zoomLive: LiveData<ZoomState>? = null
     private val zoomObserver = Observer<ZoomState> { state ->
@@ -107,11 +129,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var timerIndex = 0
     private var gridOn = false
     private var gradeOn = true
+    private var videoMode = false
+    private var torchOn = false
+    private var stabilizationOn = true
+    private var paused = false
+    private var qualityChosen: Quality = Quality.FHD
+    private var qualityOptions: List<Quality> = listOf(Quality.FHD)
 
     // ---- status ----
     private var countDown: CountDownTimer? = null
     private var pending = 0
     private var lastUri: Uri? = null
+    private var lastIsVideo = false
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val processExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
@@ -132,6 +161,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     else -> Surface.ROTATION_0
                 }
                 imageCapture?.targetRotation = rotation
+                if (recording == null) videoCapture?.targetRotation = rotation
             }
         }
     }
@@ -149,6 +179,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
         }
 
+    private val audioPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) {
+                Toast.makeText(this, "Tanpa izin mikrofon, video direkam tanpa suara.", Toast.LENGTH_LONG).show()
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -158,6 +195,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         setContentView(buildUi())
         setupPreviewTouch()
+        applyModeUi()
         updateLabels()
 
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
@@ -185,6 +223,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onDestroy() {
         super.onDestroy()
         countDown?.cancel()
+        recording?.stop()
         cameraExecutor.shutdown()
         processExecutor.shutdown()
     }
@@ -204,7 +243,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun buildUi(): View {
         val screenW = resources.displayMetrics.widthPixels
-        val previewH = screenW * 4 / 3
+        photoPreviewHeight = screenW * 4 / 3
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -220,13 +259,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         timerButton = topButton { cycleTimer() }
         gridButton = topButton { toggleGrid() }
         gradeButton = topButton { toggleGrade() }
-        for (button in listOf(flashButton, timerButton, gridButton, gradeButton)) {
+        qualityButton = topButton { cycleQuality() }
+        stabButton = topButton { toggleStabilization() }
+        val topButtons = listOf(flashButton, timerButton, gridButton, gradeButton, qualityButton, stabButton)
+        for (button in topButtons) {
             topBar.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
         }
         root.addView(topBar, LinearLayout.LayoutParams(MATCH, dp(52)))
 
-        // Area preview (rasio 3:4)
-        val previewFrame = FrameLayout(this)
+        // Area preview
+        previewFrame = FrameLayout(this)
         previewView = PreviewView(this).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -294,50 +336,126 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     leftMargin = dp(12)
                 }
         )
-        root.addView(previewFrame, LinearLayout.LayoutParams(MATCH, previewH))
+
+        recTimer = TextView(this).apply {
+            text = "00:00"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setBackgroundColor(RED)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            visibility = View.GONE
+        }
+        previewFrame.addView(
+            recTimer,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END)
+                .apply {
+                    topMargin = dp(12)
+                    rightMargin = dp(12)
+                }
+        )
+        root.addView(previewFrame, LinearLayout.LayoutParams(MATCH, photoPreviewHeight))
 
         // Bar bawah
-        val bottom = FrameLayout(this)
+        bottomBar = FrameLayout(this)
+
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        modePhoto = TextView(this).apply {
+            text = "FOTO"
+            textSize = 13f
+            setPadding(dp(18), dp(6), dp(18), dp(6))
+            setOnClickListener { setMode(false) }
+        }
+        modeVideo = TextView(this).apply {
+            text = "VIDEO"
+            textSize = 13f
+            setPadding(dp(18), dp(6), dp(18), dp(6))
+            setOnClickListener { setMode(true) }
+        }
+        modeRow.addView(modePhoto)
+        modeRow.addView(modeVideo)
+        bottomBar.addView(
+            modeRow,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                .apply { topMargin = dp(6) }
+        )
+
         shutter = ShutterView(this).apply { setOnClickListener { onShutterClick() } }
-        bottom.addView(shutter, FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER))
+        bottomBar.addView(shutter, FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER))
 
         thumbnail = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(Color.DKGRAY)
             setOnClickListener { openLast() }
         }
-        bottom.addView(
+        bottomBar.addView(
             thumbnail,
             FrameLayout.LayoutParams(dp(56), dp(56), Gravity.START or Gravity.CENTER_VERTICAL)
                 .apply { leftMargin = dp(32) }
         )
 
-        val flip = TextView(this).apply {
+        sideButton = TextView(this).apply {
             text = "Putar"
             setTextColor(Color.WHITE)
             textSize = 14f
             gravity = Gravity.CENTER
             setPadding(dp(16), dp(12), dp(16), dp(12))
             setBackgroundColor(Color.argb(90, 255, 255, 255))
-            setOnClickListener { flipCamera() }
+            setOnClickListener { onSideClick() }
         }
-        bottom.addView(
-            flip,
+        bottomBar.addView(
+            sideButton,
             FrameLayout.LayoutParams(WRAP, WRAP, Gravity.END or Gravity.CENTER_VERTICAL)
                 .apply { rightMargin = dp(32) }
         )
-        root.addView(bottom, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        root.addView(bottomBar, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
         return root
     }
 
+    /** Menyesuaikan tata letak dan tombol sesuai mode foto / video. */
+    private fun applyModeUi() {
+        if (videoMode) {
+            previewFrame.layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
+            bottomBar.layoutParams = LinearLayout.LayoutParams(MATCH, dp(170))
+            previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+        } else {
+            previewFrame.layoutParams = LinearLayout.LayoutParams(MATCH, photoPreviewHeight)
+            bottomBar.layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
+            previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+        gradeButton.visibility = if (videoMode) View.GONE else View.VISIBLE
+        qualityButton.visibility = if (videoMode) View.VISIBLE else View.GONE
+        stabButton.visibility = if (videoMode) View.VISIBLE else View.GONE
+        modePhoto.setTextColor(if (videoMode) Color.WHITE else YELLOW)
+        modeVideo.setTextColor(if (videoMode) YELLOW else Color.WHITE)
+        shutter.state = if (videoMode) ShutterView.VIDEO else ShutterView.PHOTO
+        updateSideButton()
+    }
+
     private fun updateLabels() {
         val hasFlash = camera?.cameraInfo?.hasFlashUnit() ?: true
-        flashButton.text = if (hasFlash) "Flash: ${flashNames[flashIndex]}" else "Flash: -"
+        if (videoMode) {
+            flashButton.text = if (hasFlash) "Senter: ${if (torchOn) "Nyala" else "Mati"}" else "Senter: -"
+        } else {
+            flashButton.text = if (hasFlash) "Flash: ${flashNames[flashIndex]}" else "Flash: -"
+        }
         flashButton.alpha = if (hasFlash) 1f else 0.4f
         timerButton.text = "Timer: ${timerNames[timerIndex]}"
         gridButton.text = "Grid: ${if (gridOn) "Nyala" else "Mati"}"
         gradeButton.text = "Warna: ${if (gradeOn) "iPhone" else "Asli"}"
+        qualityButton.text = "Video: ${qualityName(qualityChosen)}"
+        stabButton.text = "Stabil: ${if (stabilizationOn) "Nyala" else "Mati"}"
+    }
+
+    private fun updateSideButton() {
+        sideButton.text = when {
+            recording == null -> "Putar"
+            paused -> "Lanjut"
+            else -> "Jeda"
+        }
     }
 
     private fun updateStatus() {
@@ -349,10 +467,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
+    private fun qualityName(q: Quality): String = when (q) {
+        Quality.UHD -> "4K"
+        Quality.FHD -> "1080p"
+        Quality.HD -> "720p"
+        Quality.SD -> "480p"
+        else -> "Auto"
+    }
+
     private fun cycleFlash() {
-        if (camera?.cameraInfo?.hasFlashUnit() != true) return
-        flashIndex = (flashIndex + 1) % flashModes.size
-        imageCapture?.flashMode = flashModes[flashIndex]
+        val cam = camera ?: return
+        if (!cam.cameraInfo.hasFlashUnit()) return
+        if (videoMode) {
+            torchOn = !torchOn
+            cam.cameraControl.enableTorch(torchOn)
+        } else {
+            flashIndex = (flashIndex + 1) % flashModes.size
+            imageCapture?.flashMode = flashModes[flashIndex]
+        }
         updateLabels()
     }
 
@@ -372,6 +504,33 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         updateLabels()
     }
 
+    private fun cycleQuality() {
+        if (recording != null) return
+        val index = qualityOptions.indexOf(qualityChosen)
+        qualityChosen = qualityOptions[(index + 1) % qualityOptions.size]
+        updateLabels()
+        bindUseCases()
+    }
+
+    private fun toggleStabilization() {
+        if (recording != null) return
+        stabilizationOn = !stabilizationOn
+        updateLabels()
+        bindUseCases()
+    }
+
+    private fun setMode(video: Boolean) {
+        if (recording != null || videoMode == video) return
+        cancelCountdown()
+        videoMode = video
+        torchOn = false
+        if (video && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        applyModeUi()
+        bindUseCases()
+    }
+
     // ------------------------------------------------------------------
     // Kamera
     // ------------------------------------------------------------------
@@ -386,51 +545,98 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun bindUseCases() {
         val cameraProvider = provider ?: return
+        val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+        val ratio = if (videoMode) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
 
         val preview = Preview.Builder()
-            .setTargetAspectRatio(AspectRatio.RATIO_4_3)
+            .setTargetAspectRatio(ratio)
             .build()
             .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
-        val capture = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            .setTargetAspectRatio(AspectRatio.RATIO_4_3)
-            .setFlashMode(flashModes[flashIndex])
-            .build()
+        val useCases = ArrayList<UseCase>()
+        useCases.add(preview)
 
-        val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+        var newImageCapture: ImageCapture? = null
+        var newVideoCapture: VideoCapture<Recorder>? = null
+
+        if (videoMode) {
+            val infos = selector.filter(cameraProvider.availableCameraInfos)
+            val supported: List<Quality> = if (infos.isNotEmpty()) {
+                QualitySelector.getSupportedQualities(infos[0])
+            } else {
+                emptyList()
+            }
+            val candidates = listOf(Quality.HD, Quality.FHD, Quality.UHD).filter { it in supported }
+            qualityOptions = if (candidates.isEmpty()) listOf(Quality.FHD) else candidates
+            if (!qualityOptions.contains(qualityChosen)) {
+                qualityChosen = if (qualityOptions.contains(Quality.FHD)) Quality.FHD else qualityOptions.last()
+            }
+
+            val recorder = Recorder.Builder()
+                .setAspectRatio(AspectRatio.RATIO_16_9)
+                .setQualitySelector(
+                    QualitySelector.from(
+                        qualityChosen,
+                        FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                    )
+                )
+                .build()
+            val vc = VideoCapture.Builder(recorder)
+                .setVideoStabilizationEnabled(stabilizationOn)
+                .build()
+            newVideoCapture = vc
+            useCases.add(vc)
+        } else {
+            val capture = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setTargetAspectRatio(AspectRatio.RATIO_4_3)
+                .setFlashMode(flashModes[flashIndex])
+                .build()
+            newImageCapture = capture
+            useCases.add(capture)
+        }
 
         try {
             cameraProvider.unbindAll()
-            val boundCamera = cameraProvider.bindToLifecycle(this, selector, preview, capture)
+            val boundCamera = cameraProvider.bindToLifecycle(this, selector, *useCases.toTypedArray())
             camera = boundCamera
-            imageCapture = capture
+            imageCapture = newImageCapture
+            videoCapture = newVideoCapture
 
             zoomLive?.removeObserver(zoomObserver)
             zoomLive = boundCamera.cameraInfo.zoomState
             zoomLive?.observe(this, zoomObserver)
 
             if (!boundCamera.cameraInfo.hasFlashUnit()) {
-                capture.flashMode = ImageCapture.FLASH_MODE_OFF
+                newImageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
             }
             lockLabel.visibility = View.GONE
             focusRing.clear()
             updateLabels()
         } catch (e: Exception) {
             Toast.makeText(this, "Gagal membuka kamera: ${e.message}", Toast.LENGTH_LONG).show()
+            if (videoMode) {
+                // Kembali ke mode foto bila mode video tidak bisa dibuka
+                videoMode = false
+                applyModeUi()
+                bindUseCases()
+            }
         }
     }
 
     private fun flipCamera() {
-        countDown?.cancel()
-        countDown = null
-        countdownText.visibility = View.GONE
+        cancelCountdown()
         lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
             CameraSelector.LENS_FACING_FRONT
         } else {
             CameraSelector.LENS_FACING_BACK
         }
+        torchOn = false
         bindUseCases()
+    }
+
+    private fun onSideClick() {
+        if (recording != null) togglePause() else flipCamera()
     }
 
     private fun toggleQuickZoom() {
@@ -495,25 +701,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     // ------------------------------------------------------------------
-    // Pengambilan foto
+    // Tombol rana, timer
     // ------------------------------------------------------------------
 
-    private fun onShutterClick() {
-        if (imageCapture == null) return
+    private fun cancelCountdown(): Boolean {
+        val cd = countDown ?: return false
+        cd.cancel()
+        countDown = null
+        countdownText.visibility = View.GONE
+        return true
+    }
 
-        // Tap saat hitung mundur berjalan = batal
-        if (countDown != null) {
-            countDown?.cancel()
-            countDown = null
-            countdownText.visibility = View.GONE
-            return
-        }
-
-        val seconds = timerValues[timerIndex]
-        if (seconds == 0) {
-            capture()
-            return
-        }
+    private fun startCountdown(seconds: Int, onDone: () -> Unit) {
         countdownText.visibility = View.VISIBLE
         countDown = object : CountDownTimer(seconds * 1000L, 1000L) {
             override fun onTick(millisUntilFinished: Long) {
@@ -523,10 +722,32 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             override fun onFinish() {
                 countdownText.visibility = View.GONE
                 countDown = null
-                capture()
+                onDone()
             }
         }.start()
     }
+
+    private fun onShutterClick() {
+        if (videoMode) {
+            if (recording != null) {
+                stopRecording()
+                return
+            }
+            if (videoCapture == null) return
+            if (cancelCountdown()) return
+            val seconds = timerValues[timerIndex]
+            if (seconds == 0) startRecording() else startCountdown(seconds) { startRecording() }
+        } else {
+            if (imageCapture == null) return
+            if (cancelCountdown()) return
+            val seconds = timerValues[timerIndex]
+            if (seconds == 0) capture() else startCountdown(seconds) { capture() }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Foto
+    // ------------------------------------------------------------------
 
     private fun capture() {
         val ic = imageCapture ?: return
@@ -613,6 +834,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             updateStatus()
             if (uri != null) {
                 lastUri = uri
+                lastIsVideo = false
                 if (thumbBitmap != null) thumbnail.setImageBitmap(thumbBitmap)
             } else {
                 Toast.makeText(
@@ -655,12 +877,100 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         return uri
     }
 
+    // ------------------------------------------------------------------
+    // Video
+    // ------------------------------------------------------------------
+
+    private fun startRecording() {
+        val vc = videoCapture ?: return
+        val name = "VID_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, name)
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/CamProjek")
+        }
+        val outputOptions = MediaStoreOutputOptions.Builder(
+            contentResolver,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        ).setContentValues(values).build()
+
+        var pendingRecording = vc.output.prepareRecording(this, outputOptions)
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            pendingRecording = pendingRecording.withAudioEnabled()
+        }
+        paused = false
+        recording = pendingRecording.start(mainExecutor) { event -> onVideoEvent(event) }
+        shutter.state = ShutterView.RECORDING
+        recTimer.text = "00:00"
+        recTimer.visibility = View.VISIBLE
+        updateSideButton()
+    }
+
+    private fun stopRecording() {
+        recording?.stop()
+    }
+
+    private fun togglePause() {
+        val rec = recording ?: return
+        if (paused) {
+            rec.resume()
+            paused = false
+        } else {
+            rec.pause()
+            paused = true
+        }
+        updateSideButton()
+    }
+
+    private fun onVideoEvent(event: VideoRecordEvent) {
+        when (event) {
+            is VideoRecordEvent.Status -> {
+                val seconds = event.recordingStats.recordedDurationNanos / 1_000_000_000L
+                recTimer.text = String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60)
+            }
+            is VideoRecordEvent.Finalize -> {
+                recording = null
+                paused = false
+                shutter.state = if (videoMode) ShutterView.VIDEO else ShutterView.PHOTO
+                recTimer.visibility = View.GONE
+                updateSideButton()
+                if (event.hasError()) {
+                    Toast.makeText(
+                        this,
+                        "Perekaman berhenti dengan masalah (kode ${event.error})",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    val uri = event.outputResults.outputUri
+                    lastUri = uri
+                    lastIsVideo = true
+                    loadVideoThumbnail(uri)
+                    Toast.makeText(this, "Video tersimpan di Movies/CamProjek", Toast.LENGTH_SHORT).show()
+                }
+            }
+            else -> {}
+        }
+    }
+
+    private fun loadVideoThumbnail(uri: Uri) {
+        processExecutor.execute {
+            val bitmap = try {
+                contentResolver.loadThumbnail(uri, Size(160, 160), null)
+            } catch (e: Exception) {
+                null
+            }
+            if (bitmap != null) {
+                runOnUiThread { thumbnail.setImageBitmap(bitmap) }
+            }
+        }
+    }
+
     private fun openLast() {
         val uri = lastUri ?: return
+        val mime = if (lastIsVideo) "video/mp4" else "image/jpeg"
         try {
             startActivity(
                 Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, "image/jpeg")
+                    .setDataAndType(uri, mime)
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             )
         } catch (e: Exception) {
