@@ -13,7 +13,11 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.net.Uri
 import android.os.Bundle
 import android.os.CountDownTimer
@@ -36,6 +40,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
@@ -97,6 +102,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var gradeButton: TextView
     private lateinit var qualityButton: TextView
     private lateinit var stabButton: TextView
+    private lateinit var fpsButton: TextView
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
     private lateinit var sideButton: TextView
@@ -136,13 +142,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var gradeOn = true
     private var videoMode = false
     private var torchOn = false
-    private var stabilizationOn = false
+    private var stabilizationOn = true
     private var recordingHasAudio = false
     private var currentVideoFile: File? = null
     private var audioRetried = false
     private var paused = false
     private var qualityChosen: Quality = Quality.FHD
     private var qualityOptions: List<Quality> = listOf(Quality.FHD)
+    private var fpsChosen = 30
+    private var fpsOptions: List<Int> = listOf(30)
+    private var eisSupported: Boolean? = null
+    @Volatile private var eisState = -1
 
     // ---- status ----
     private var countDown: CountDownTimer? = null
@@ -269,7 +279,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         gradeButton = topButton { toggleGrade() }
         qualityButton = topButton { cycleQuality() }
         stabButton = topButton { toggleStabilization() }
-        val topButtons = listOf(flashButton, timerButton, gridButton, gradeButton, qualityButton, stabButton)
+        fpsButton = topButton { cycleFps() }
+        val topButtons = listOf(flashButton, timerButton, gridButton, gradeButton, qualityButton, fpsButton, stabButton)
         for (button in topButtons) {
             topBar.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
         }
@@ -429,14 +440,18 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             previewFrame.layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
             bottomBar.layoutParams = LinearLayout.LayoutParams(MATCH, dp(170))
             previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+            // Mode video: preview lebih ringan agar perekaman tidak berebut sumber daya
+            previewView.implementationMode = PreviewView.ImplementationMode.PERFORMANCE
         } else {
             previewFrame.layoutParams = LinearLayout.LayoutParams(MATCH, photoPreviewHeight)
             bottomBar.layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
             previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+            previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
         gradeButton.visibility = if (videoMode) View.GONE else View.VISIBLE
         qualityButton.visibility = if (videoMode) View.VISIBLE else View.GONE
         stabButton.visibility = if (videoMode) View.VISIBLE else View.GONE
+        fpsButton.visibility = if (videoMode) View.VISIBLE else View.GONE
         modePhoto.setTextColor(if (videoMode) Color.WHITE else YELLOW)
         modeVideo.setTextColor(if (videoMode) YELLOW else Color.WHITE)
         shutter.state = if (videoMode) ShutterView.VIDEO else ShutterView.PHOTO
@@ -456,6 +471,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         gradeButton.text = "Warna: ${if (gradeOn) "iPhone" else "Asli"}"
         qualityButton.text = "Video: ${qualityName(qualityChosen)}"
         stabButton.text = "Stabil: ${if (stabilizationOn) "Nyala" else "Mati"}"
+        fpsButton.text = "FPS: $fpsChosen"
     }
 
     private fun updateSideButton() {
@@ -520,6 +536,27 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         bindUseCases()
     }
 
+    private fun cycleFps() {
+        if (recording != null) return
+        val index = fpsOptions.indexOf(fpsChosen)
+        fpsChosen = fpsOptions[(index + 1) % fpsOptions.size]
+        updateLabels()
+        bindUseCases()
+    }
+
+    private fun updateEisLabel() {
+        if (!videoMode) return
+        val text = when {
+            !stabilizationOn -> "Stabilisasi dimatikan"
+            eisState == -1 -> return
+            eisState == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON -> "Stabilisasi aktif"
+            eisSupported == false -> "HP tidak menyediakan stabilisasi"
+            else -> "Stabilisasi tidak aktif di mode ini"
+        }
+        statusLabel.text = text
+        statusLabel.visibility = View.VISIBLE
+    }
+
     private fun toggleStabilization() {
         if (recording != null) return
         stabilizationOn = !stabilizationOn
@@ -580,11 +617,30 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 qualityChosen = if (qualityOptions.contains(Quality.FHD)) Quality.FHD else qualityOptions.last()
             }
 
-            val targetBitrate = when (qualityChosen) {
+            var can60 = false
+            eisSupported = null
+            val info0 = infos.firstOrNull()
+            if (info0 != null) {
+                try {
+                    val c2 = Camera2CameraInfo.from(info0)
+                    val ranges = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                    can60 = ranges?.any { it.upper >= 60 } == true
+                    val modes = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    eisSupported = modes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                } catch (e: Exception) {
+                    // abaikan: pakai 30 fps saja
+                }
+            }
+            fpsOptions = if (can60 && qualityChosen != Quality.UHD) listOf(30, 60) else listOf(30)
+            if (!fpsOptions.contains(fpsChosen)) fpsChosen = 30
+            eisState = -1
+
+            val baseBitrate = when (qualityChosen) {
                 Quality.UHD -> 40_000_000
                 Quality.FHD -> 14_000_000
                 else -> 7_000_000
             }
+            val targetBitrate = if (fpsChosen == 60) baseBitrate * 3 / 2 else baseBitrate
             val recorder = Recorder.Builder()
                 .setAspectRatio(AspectRatio.RATIO_16_9)
                 .setTargetVideoEncodingBitRate(targetBitrate)
@@ -596,8 +652,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 )
                 .build()
             val vcBuilder = VideoCapture.Builder(recorder)
+            val ext = Camera2Interop.Extender(vcBuilder)
+            // Kunci frame rate (30 atau 60) supaya tidak turun sendiri saat cahaya redup
+            vcBuilder.setTargetFrameRate(android.util.Range(fpsChosen, fpsChosen))
+            ext.setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    val mode = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: return
+                    if (mode != eisState) {
+                        eisState = mode
+                        runOnUiThread { updateEisLabel() }
+                    }
+                }
+            })
             if (stabilizationOn) {
-                Camera2Interop.Extender(vcBuilder).setCaptureRequestOption(
+                ext.setCaptureRequestOption(
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 )
@@ -632,8 +704,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             lockLabel.visibility = View.GONE
             focusRing.clear()
             updateLabels()
+            if (videoMode) updateEisLabel() else updateStatus()
         } catch (e: Exception) {
             Toast.makeText(this, "Gagal membuka kamera: ${e.message}", Toast.LENGTH_LONG).show()
+            if (videoMode && fpsChosen == 60) {
+                // 60 fps tidak didukung kombinasi ini: kembali ke 30 fps
+                fpsChosen = 30
+                updateLabels()
+                bindUseCases()
+                return
+            }
             if (videoMode) {
                 // Kembali ke mode foto bila mode video tidak bisa dibuka
                 videoMode = false
