@@ -133,7 +133,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var gradeOn = true
     private var videoMode = false
     private var torchOn = false
-    private var stabilizationOn = true
+    private var stabilizationOn = false
+    private var recordingHasAudio = false
+    private var audioRetried = false
     private var paused = false
     private var qualityChosen: Quality = Quality.FHD
     private var qualityOptions: List<Quality> = listOf(Quality.FHD)
@@ -888,7 +890,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     // Video
     // ------------------------------------------------------------------
 
-    private fun startRecording() {
+    private fun startRecording(allowAudio: Boolean = true) {
         val vc = videoCapture ?: return
         val name = "VID_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {
@@ -901,8 +903,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         ).setContentValues(values).build()
 
         var pendingRecording = vc.output.prepareRecording(this, outputOptions)
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+        if (allowAudio) audioRetried = false
+        recordingHasAudio = false
+        if (allowAudio &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
             pendingRecording = pendingRecording.withAudioEnabled()
+            recordingHasAudio = true
         }
         paused = false
         recording = pendingRecording.start(mainExecutor) { event -> onVideoEvent(event) }
@@ -940,7 +947,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 shutter.state = if (videoMode) ShutterView.VIDEO else ShutterView.PHOTO
                 recTimer.visibility = View.GONE
                 updateSideButton()
-                if (event.hasError()) {
+                if (event.hasError() &&
+                    event.error == VideoRecordEvent.Finalize.ERROR_ENCODING_FAILED &&
+                    recordingHasAudio && !audioRetried
+                ) {
+                    // Encoder gagal: coba lagi sekali tanpa suara
+                    audioRetried = true
+                    Toast.makeText(this, "Encoder gagal, mencoba lagi tanpa suara", Toast.LENGTH_SHORT).show()
+                    startRecording(allowAudio = false)
+                } else if (event.hasError()) {
                     Toast.makeText(
                         this,
                         "Perekaman berhenti dengan masalah (kode ${event.error})",
@@ -952,6 +967,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     lastIsVideo = true
                     loadVideoThumbnail(uri)
                     Toast.makeText(this, "Video tersimpan di Movies/CamProjek", Toast.LENGTH_SHORT).show()
+                    audioRetried = false
                 }
             }
             else -> {}
