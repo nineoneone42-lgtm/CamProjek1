@@ -18,6 +18,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.TonemapCurve
 import android.net.Uri
 import android.os.Bundle
 import android.os.CountDownTimer
@@ -45,6 +46,7 @@ import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -103,6 +105,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var qualityButton: TextView
     private lateinit var stabButton: TextView
     private lateinit var fpsButton: TextView
+    private lateinit var topBar2: LinearLayout
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
     private lateinit var sideButton: TextView
@@ -153,6 +156,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var fpsOptions: List<Int> = listOf(30)
     private var eisSupported: Boolean? = null
     @Volatile private var eisState = -1
+    private var toneSupported: Boolean? = null
+    private var toneMaxPoints = 0
+    @Volatile private var toneState = -1
+    private var fpsInfo = "-"
+    @Volatile private var fpsActual = 0
+    private var camStateLive: LiveData<CameraState>? = null
+    private val camStateObserver = Observer<CameraState> { state ->
+        if (state.error != null && videoMode && fpsChosen == 60) {
+            fpsChosen = 30
+            Toast.makeText(this, "60 fps ditolak kamera, kembali ke 30 fps", Toast.LENGTH_LONG).show()
+            updateLabels()
+            bindUseCases()
+        }
+    }
 
     // ---- status ----
     private var countDown: CountDownTimer? = null
@@ -280,11 +297,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         qualityButton = topButton { cycleQuality() }
         stabButton = topButton { toggleStabilization() }
         fpsButton = topButton { cycleFps() }
-        val topButtons = listOf(flashButton, timerButton, gridButton, gradeButton, qualityButton, fpsButton, stabButton)
+        val topButtons = listOf(flashButton, timerButton, gridButton, gradeButton)
         for (button in topButtons) {
             topBar.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
         }
         root.addView(topBar, LinearLayout.LayoutParams(MATCH, dp(52)))
+
+        // Baris kedua khusus mode video
+        topBar2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        for (button in listOf(qualityButton, fpsButton, stabButton)) {
+            topBar2.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
+        }
+        root.addView(topBar2, LinearLayout.LayoutParams(MATCH, dp(40)))
 
         // Area preview
         previewFrame = FrameLayout(this)
@@ -448,10 +476,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
             previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
-        gradeButton.visibility = if (videoMode) View.GONE else View.VISIBLE
-        qualityButton.visibility = if (videoMode) View.VISIBLE else View.GONE
-        stabButton.visibility = if (videoMode) View.VISIBLE else View.GONE
-        fpsButton.visibility = if (videoMode) View.VISIBLE else View.GONE
+        topBar2.visibility = if (videoMode) View.VISIBLE else View.GONE
         modePhoto.setTextColor(if (videoMode) Color.WHITE else YELLOW)
         modeVideo.setTextColor(if (videoMode) YELLOW else Color.WHITE)
         shutter.state = if (videoMode) ShutterView.VIDEO else ShutterView.PHOTO
@@ -524,8 +549,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun toggleGrade() {
+        if (recording != null) return
         gradeOn = !gradeOn
         updateLabels()
+        if (videoMode) bindUseCases()
     }
 
     private fun cycleQuality() {
@@ -546,15 +573,43 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun updateEisLabel() {
         if (!videoMode) return
-        val text = when {
-            !stabilizationOn -> "Stabilisasi dimatikan"
-            eisState == -1 -> return
-            eisState == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON -> "Stabilisasi aktif"
-            eisSupported == false -> "HP tidak menyediakan stabilisasi"
-            else -> "Stabilisasi tidak aktif di mode ini"
+        val lines = ArrayList<String>()
+        when {
+            !stabilizationOn -> lines.add("Stabilisasi: dimatikan")
+            eisState == -1 -> {}
+            eisState == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON -> lines.add("Stabilisasi: aktif")
+            eisSupported == false -> lines.add("Stabilisasi: tidak disediakan HP")
+            else -> lines.add("Stabilisasi: tidak aktif di mode ini")
         }
-        statusLabel.text = text
+        when {
+            !gradeOn -> lines.add("Warna: asli")
+            toneSupported != true -> lines.add("Warna iPhone: tidak didukung HP (video warna asli)")
+            toneState == -1 -> {}
+            toneState == CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE -> lines.add("Warna iPhone: aktif")
+            else -> lines.add("Warna iPhone: tidak diterapkan HP")
+        }
+        if (fpsActual > 0) lines.add("FPS aktual: sekitar $fpsActual")
+        lines.add("FPS yang dilaporkan HP: $fpsInfo")
+        statusLabel.text = lines.joinToString("\n")
         statusLabel.visibility = View.VISIBLE
+    }
+
+    /** Kurva nada iPhone untuk ISP kamera: sRGB lalu kurva Grading.tone (bayangan terangkat, kontras tengah). */
+    private fun buildToneCurve(n: Int): TonemapCurve {
+        val pts = FloatArray(n * 2)
+        for (i in 0 until n) {
+            val t = i / (n - 1).toFloat()
+            val x = t * t
+            val srgb = if (x <= 0.0031308f) {
+                12.92f * x
+            } else {
+                1.055f * Math.pow(x.toDouble(), 1.0 / 2.4).toFloat() - 0.055f
+            }
+            val y = Grading.tone(srgb.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+            pts[i * 2] = x
+            pts[i * 2 + 1] = y
+        }
+        return TonemapCurve(pts, pts, pts)
     }
 
     private fun toggleStabilization() {
@@ -619,6 +674,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
             var can60 = false
             eisSupported = null
+            toneSupported = null
+            toneState = -1
+            fpsInfo = "-"
             val info0 = infos.firstOrNull()
             if (info0 != null) {
                 try {
@@ -627,11 +685,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     can60 = ranges?.any { it.upper >= 60 } == true
                     val modes = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
                     eisSupported = modes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                    val toneModes = c2.getCameraCharacteristic(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+                    val maxPts = c2.getCameraCharacteristic(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+                    toneMaxPoints = maxPts
+                    toneSupported = toneModes?.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE) == true && maxPts >= 16
+                    fpsInfo = ranges?.joinToString(", ") { "${it.lower}-${it.upper}" } ?: "-"
                 } catch (e: Exception) {
                     // abaikan: pakai 30 fps saja
                 }
             }
-            fpsOptions = if (can60 && qualityChosen != Quality.UHD) listOf(30, 60) else listOf(30)
+            fpsOptions = if (qualityChosen != Quality.UHD) listOf(30, 60) else listOf(30)
+            fpsActual = 0
             if (!fpsOptions.contains(fpsChosen)) fpsChosen = 30
             eisState = -1
 
@@ -655,15 +719,25 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             val ext = Camera2Interop.Extender(vcBuilder)
             // Kunci frame rate (30 atau 60) supaya tidak turun sendiri saat cahaya redup
             vcBuilder.setTargetFrameRate(android.util.Range(fpsChosen, fpsChosen))
+            // Paksa juga lewat Camera2 (sebagian HP menerima 60 fps walau tidak ada di daftar resmi)
+            ext.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                android.util.Range(fpsChosen, fpsChosen)
+            )
             ext.setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
                     result: TotalCaptureResult
                 ) {
-                    val mode = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: return
-                    if (mode != eisState) {
-                        eisState = mode
+                    val stab = result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: 0
+                    val tone = result.get(CaptureResult.TONEMAP_MODE) ?: -1
+                    val dur = result.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L
+                    val fpsNow = if (dur > 0L) (Math.round(1_000_000_000.0 / dur / 5.0) * 5).toInt() else 0
+                    if (stab != eisState || tone != toneState || fpsNow != fpsActual) {
+                        eisState = stab
+                        toneState = tone
+                        fpsActual = fpsNow
                         runOnUiThread { updateEisLabel() }
                     }
                 }
@@ -673,6 +747,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 )
+            }
+            if (gradeOn && toneSupported == true) {
+                val points = min(toneMaxPoints, 64)
+                ext.setCaptureRequestOption(
+                    CaptureRequest.TONEMAP_MODE,
+                    CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE
+                )
+                ext.setCaptureRequestOption(CaptureRequest.TONEMAP_CURVE, buildToneCurve(points))
             }
             val vc = vcBuilder.build()
             newVideoCapture = vc
@@ -697,6 +779,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             zoomLive?.removeObserver(zoomObserver)
             zoomLive = boundCamera.cameraInfo.zoomState
             zoomLive?.observe(this, zoomObserver)
+
+            camStateLive?.removeObserver(camStateObserver)
+            camStateLive = boundCamera.cameraInfo.cameraState
+            camStateLive?.observe(this, camStateObserver)
 
             if (!boundCamera.cameraInfo.hasFlashUnit()) {
                 newImageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
