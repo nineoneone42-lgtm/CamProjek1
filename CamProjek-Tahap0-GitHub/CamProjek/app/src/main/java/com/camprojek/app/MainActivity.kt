@@ -143,6 +143,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var timerIndex = 0
     private var gridOn = false
     private var gradeOn = true
+    private var logOn = false
+    private var oisSupported = false
     private var videoMode = false
     private var torchOn = false
     private var stabilizationOn = true
@@ -493,7 +495,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         flashButton.alpha = if (hasFlash) 1f else 0.4f
         timerButton.text = "Timer: ${timerNames[timerIndex]}"
         gridButton.text = "Grid: ${if (gridOn) "Nyala" else "Mati"}"
-        gradeButton.text = "Warna: ${if (gradeOn) "iPhone" else "Asli"}"
+        gradeButton.text = when {
+            !gradeOn -> "Warna: Asli"
+            videoMode && logOn -> "Warna: Log"
+            else -> "Warna: iPhone"
+        }
         qualityButton.text = "Video: ${qualityName(qualityChosen)}"
         stabButton.text = "Stabil: ${if (stabilizationOn) "Nyala" else "Mati"}"
         fpsButton.text = "FPS: $fpsChosen"
@@ -550,9 +556,26 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun toggleGrade() {
         if (recording != null) return
-        gradeOn = !gradeOn
-        updateLabels()
-        if (videoMode) bindUseCases()
+        if (videoMode) {
+            // Video: iPhone -> Log -> Asli -> iPhone
+            when {
+                !gradeOn -> {
+                    gradeOn = true
+                    logOn = false
+                }
+                !logOn -> logOn = true
+                else -> {
+                    logOn = false
+                    gradeOn = false
+                }
+            }
+            updateLabels()
+            bindUseCases()
+        } else {
+            gradeOn = !gradeOn
+            logOn = false
+            updateLabels()
+        }
     }
 
     private fun cycleQuality() {
@@ -581,17 +604,35 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             eisSupported == false -> lines.add("Stabilisasi: tidak disediakan HP")
             else -> lines.add("Stabilisasi: tidak aktif di mode ini")
         }
+        val gradeName = if (logOn) "Log" else "iPhone"
         when {
             !gradeOn -> lines.add("Warna: asli")
-            toneSupported != true -> lines.add("Warna iPhone: tidak didukung HP (video warna asli)")
+            toneSupported != true -> lines.add("Warna $gradeName: tidak didukung HP (video warna asli)")
             toneState == -1 -> {}
-            toneState == CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE -> lines.add("Warna iPhone: aktif")
-            else -> lines.add("Warna iPhone: tidak diterapkan HP")
+            toneState == CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE -> lines.add("Warna $gradeName: aktif")
+            else -> lines.add("Warna $gradeName: tidak diterapkan HP")
         }
+        lines.add("OIS (optik): ${if (oisSupported) "ada" else "tidak ada"}")
         if (fpsActual > 0) lines.add("FPS aktual: sekitar $fpsActual")
         lines.add("FPS yang dilaporkan HP: $fpsInfo")
         statusLabel.text = lines.joinToString("\n")
         statusLabel.visibility = View.VISIBLE
+    }
+
+    /** Kurva Log datar untuk ISP kamera: bayangan terangkat, highlight dikompres, siap di-grading. */
+    private fun buildLogCurve(n: Int): TonemapCurve {
+        val pts = FloatArray(n * 2)
+        val k = 10.0
+        val black = 0.06f
+        val white = 0.97f
+        for (i in 0 until n) {
+            val t = i / (n - 1).toFloat()
+            val x = t * t * t
+            val l = (Math.log(1.0 + k * x) / Math.log(1.0 + k)).toFloat()
+            pts[i * 2] = x
+            pts[i * 2 + 1] = (black + (white - black) * l).coerceIn(0f, 1f)
+        }
+        return TonemapCurve(pts, pts, pts)
     }
 
     /** Kurva nada iPhone untuk ISP kamera: sRGB lalu kurva Grading.tone (bayangan terangkat, kontras tengah). */
@@ -674,6 +715,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
             var can60 = false
             eisSupported = null
+            oisSupported = false
             toneSupported = null
             toneState = -1
             fpsInfo = "-"
@@ -685,6 +727,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     can60 = ranges?.any { it.upper >= 60 } == true
                     val modes = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
                     eisSupported = modes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                    val oisModes = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                    oisSupported = oisModes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
                     val toneModes = c2.getCameraCharacteristic(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
                     val maxPts = c2.getCameraCharacteristic(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
                     toneMaxPoints = maxPts
@@ -704,7 +748,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 Quality.FHD -> 14_000_000
                 else -> 7_000_000
             }
-            val targetBitrate = if (fpsChosen == 60) baseBitrate * 3 / 2 else baseBitrate
+            var targetBitrate = if (fpsChosen == 60) baseBitrate * 3 / 2 else baseBitrate
+            if (gradeOn && logOn) targetBitrate = targetBitrate * 5 / 4
             val recorder = Recorder.Builder()
                 .setAspectRatio(AspectRatio.RATIO_16_9)
                 .setTargetVideoEncodingBitRate(targetBitrate)
@@ -748,13 +793,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 )
             }
+            if (stabilizationOn && oisSupported) {
+                ext.setCaptureRequestOption(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                )
+            }
             if (gradeOn && toneSupported == true) {
                 val points = min(toneMaxPoints, 64)
                 ext.setCaptureRequestOption(
                     CaptureRequest.TONEMAP_MODE,
                     CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE
                 )
-                ext.setCaptureRequestOption(CaptureRequest.TONEMAP_CURVE, buildToneCurve(points))
+                ext.setCaptureRequestOption(
+                    CaptureRequest.TONEMAP_CURVE,
+                    if (logOn) buildLogCurve(points) else buildToneCurve(points)
+                )
             }
             val vc = vcBuilder.build()
             newVideoCapture = vc
