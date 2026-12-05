@@ -1,270 +1,687 @@
 package com.camprojek.app
 
-import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
+import android.Manifest
+import android.content.ContentValues
 import android.content.Context
-import android.graphics.ImageFormat
-import android.graphics.Typeface
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
-import android.media.MediaRecorder
-import android.os.Build
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Matrix
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.net.Uri
 import android.os.Bundle
-import android.util.Size
-import android.widget.Button
+import android.os.CountDownTimer
+import android.provider.MediaStore
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.OrientationEventListener
+import android.view.ScaleGestureDetector
+import android.view.Surface
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import kotlin.math.sqrt
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.AspectRatio
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.ZoomState
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.max
+import kotlin.math.min
+
+private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+private val YELLOW = 0xFFFFD60A.toInt()
 
 /**
- * Tahap 0: pengecek kemampuan kamera.
- * Hanya membaca karakteristik kamera lewat Camera2, tidak membuka kamera
- * dan tidak membutuhkan izin apa pun.
+ * Cam Projek - Tahap 1.
+ * Preview, foto JPEG dengan grading "natural ala iPhone", grid, level, timer,
+ * fokus ketuk / tahan, zoom, flash, dan ganti kamera depan-belakang.
  */
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity(), SensorEventListener {
 
-    private var report: String = ""
+    // ---- tampilan ----
+    private lateinit var previewView: PreviewView
+    private lateinit var gridOverlay: GridOverlayView
+    private lateinit var levelView: LevelView
+    private lateinit var focusRing: FocusRingView
+    private lateinit var flashButton: TextView
+    private lateinit var timerButton: TextView
+    private lateinit var gridButton: TextView
+    private lateinit var gradeButton: TextView
+    private lateinit var zoomLabel: TextView
+    private lateinit var countdownText: TextView
+    private lateinit var lockLabel: TextView
+    private lateinit var statusLabel: TextView
+    private lateinit var thumbnail: ImageView
+    private lateinit var shutter: ShutterView
+
+    // ---- kamera ----
+    private var provider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var imageCapture: ImageCapture? = null
+    private var lensFacing = CameraSelector.LENS_FACING_BACK
+    private var zoomLive: LiveData<ZoomState>? = null
+    private val zoomObserver = Observer<ZoomState> { state ->
+        zoomLabel.text = String.format(Locale.US, "%.1fx", state.zoomRatio)
+    }
+
+    // ---- pengaturan ----
+    private val flashModes = intArrayOf(
+        ImageCapture.FLASH_MODE_OFF,
+        ImageCapture.FLASH_MODE_AUTO,
+        ImageCapture.FLASH_MODE_ON
+    )
+    private val flashNames = arrayOf("Mati", "Auto", "Nyala")
+    private val timerValues = intArrayOf(0, 3, 10)
+    private val timerNames = arrayOf("Mati", "3 dtk", "10 dtk")
+    private var flashIndex = 0
+    private var timerIndex = 0
+    private var gridOn = false
+    private var gradeOn = true
+
+    // ---- status ----
+    private var countDown: CountDownTimer? = null
+    private var pending = 0
+    private var lastUri: Uri? = null
+    private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val processExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+
+    // ---- sensor ----
+    private lateinit var sensorManager: SensorManager
+    private var gx = 0f
+    private var gy = 9.8f
+    private var gz = 0f
+
+    private val orientationListener: OrientationEventListener by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == OrientationEventListener.ORIENTATION_UNKNOWN) return
+                val rotation = when {
+                    orientation in 45..134 -> Surface.ROTATION_270
+                    orientation in 135..224 -> Surface.ROTATION_180
+                    orientation in 225..314 -> Surface.ROTATION_90
+                    else -> Surface.ROTATION_0
+                }
+                imageCapture?.targetRotation = rotation
+            }
+        }
+    }
+
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                startCamera()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Izin kamera ditolak. Aktifkan lewat Pengaturan > Aplikasi > Cam Projek.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.BLACK
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
 
-        report = try {
-            buildReport()
-        } catch (e: Exception) {
-            "Gagal membuat laporan: ${e.javaClass.simpleName}: ${e.message}"
-        }
+        setContentView(buildUi())
+        setupPreviewTouch()
+        updateLabels()
 
-        val pad = (16 * resources.displayMetrics.density).toInt()
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startCamera()
+        } else {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
 
-        val button = Button(this).apply {
-            text = "Salin laporan"
-            setOnClickListener { copyReport() }
+    override fun onResume() {
+        super.onResume()
+        val accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (accelerometer != null) {
+            sensorManager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_UI)
         }
-        val textView = TextView(this).apply {
-            text = report
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextIsSelectable(true)
-        }
-        val scroll = ScrollView(this).apply { addView(textView) }
+        if (orientationListener.canDetectOrientation()) orientationListener.enable()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        sensorManager.unregisterListener(this)
+        orientationListener.disable()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        countDown?.cancel()
+        cameraExecutor.shutdown()
+        processExecutor.shutdown()
+    }
+
+    // ------------------------------------------------------------------
+    // Antarmuka
+    // ------------------------------------------------------------------
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun topButton(onClick: () -> Unit): TextView = TextView(this).apply {
+        setTextColor(Color.WHITE)
+        textSize = 12f
+        gravity = Gravity.CENTER
+        setOnClickListener { onClick() }
+    }
+
+    private fun buildUi(): View {
+        val screenW = resources.displayMetrics.widthPixels
+        val previewH = screenW * 4 / 3
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad * 2, pad, pad)
-            addView(
-                button,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
-            addView(
-                scroll,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    0,
-                    1f
-                )
-            )
-        }
-        setContentView(root)
-    }
-
-    private fun copyReport() {
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("laporan kamera", report))
-        Toast.makeText(this, "Laporan disalin", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun buildReport(): String {
-        val sb = StringBuilder()
-        sb.appendLine("LAPORAN KEMAMPUAN KAMERA (Camera2)")
-        sb.appendLine("Perangkat: ${Build.MANUFACTURER} ${Build.MODEL}")
-        sb.appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-
-        val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val ids = manager.cameraIdList
-        sb.appendLine("ID kamera yang terlihat: ${ids.joinToString()}")
-
-        if (Build.VERSION.SDK_INT >= 30) {
-            val concurrent = manager.concurrentCameraIds
-            sb.appendLine(
-                "Kombinasi kamera bersamaan: " +
-                    if (concurrent.isEmpty()) "tidak ada" else concurrent.toString()
-            )
+            setBackgroundColor(Color.BLACK)
         }
 
-        for (id in ids) {
-            sb.appendLine()
-            sb.appendLine("---- Kamera $id ----")
-            describeCamera(sb, manager.getCameraCharacteristics(id))
+        // Bar atas
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        return sb.toString()
-    }
-
-    private fun describeCamera(sb: StringBuilder, c: CameraCharacteristics) {
-        val facing = when (c.get(CameraCharacteristics.LENS_FACING)) {
-            CameraCharacteristics.LENS_FACING_FRONT -> "Depan"
-            CameraCharacteristics.LENS_FACING_BACK -> "Belakang"
-            CameraCharacteristics.LENS_FACING_EXTERNAL -> "Eksternal"
-            else -> "Tidak diketahui"
+        flashButton = topButton { cycleFlash() }
+        timerButton = topButton { cycleTimer() }
+        gridButton = topButton { toggleGrid() }
+        gradeButton = topButton { toggleGrade() }
+        for (button in listOf(flashButton, timerButton, gridButton, gradeButton)) {
+            topBar.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
         }
-        sb.appendLine("Arah: $facing")
+        root.addView(topBar, LinearLayout.LayoutParams(MATCH, dp(52)))
 
-        val level = when (c.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
-            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
-            else -> "?"
+        // Area preview (rasio 3:4)
+        val previewFrame = FrameLayout(this)
+        previewView = PreviewView(this).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
-        sb.appendLine("Level hardware Camera2: $level")
+        previewFrame.addView(previewView, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
-        sb.appendLine("Kapabilitas: " + caps.joinToString { CAPS[it] ?: "ID_$it" })
-        sb.appendLine(
-            "  RAW: ${yn(3 in caps)} | Manual sensor: ${yn(1 in caps)} | " +
-                "High-speed: ${yn(9 in caps)} | Multi-kamera logis: ${yn(11 in caps)}"
+        gridOverlay = GridOverlayView(this).apply { visibility = View.GONE }
+        previewFrame.addView(gridOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        levelView = LevelView(this)
+        previewFrame.addView(levelView, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        focusRing = FocusRingView(this)
+        previewFrame.addView(focusRing, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        zoomLabel = TextView(this).apply {
+            text = "1.0x"
+            setTextColor(YELLOW)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.argb(120, 0, 0, 0))
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setOnClickListener { toggleQuickZoom() }
+        }
+        previewFrame.addView(
+            zoomLabel,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                .apply { bottomMargin = dp(12) }
         )
 
-        if (Build.VERSION.SDK_INT >= 28) {
-            val physical = c.physicalCameraIds
-            if (physical.isNotEmpty()) {
-                sb.appendLine("Kamera fisik di dalamnya: ${physical.joinToString()}")
-            }
+        countdownText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 96f
+            gravity = Gravity.CENTER
+            visibility = View.GONE
         }
+        previewFrame.addView(countdownText, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        val sensorSize = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-        val focals = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-        if (focals != null) {
-            val text = focals.joinToString { f ->
-                if (sensorSize != null) {
-                    val diag = sqrt(
-                        sensorSize.width * sensorSize.width +
-                            sensorSize.height * sensorSize.height
+        lockLabel = TextView(this).apply {
+            text = "TITIK FOKUS DIKUNCI"
+            setTextColor(Color.BLACK)
+            textSize = 12f
+            setBackgroundColor(YELLOW)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            visibility = View.GONE
+        }
+        previewFrame.addView(
+            lockLabel,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                .apply { topMargin = dp(12) }
+        )
+
+        statusLabel = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            setBackgroundColor(Color.argb(120, 0, 0, 0))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            visibility = View.GONE
+        }
+        previewFrame.addView(
+            statusLabel,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START)
+                .apply {
+                    topMargin = dp(12)
+                    leftMargin = dp(12)
+                }
+        )
+        root.addView(previewFrame, LinearLayout.LayoutParams(MATCH, previewH))
+
+        // Bar bawah
+        val bottom = FrameLayout(this)
+        shutter = ShutterView(this).apply { setOnClickListener { onShutterClick() } }
+        bottom.addView(shutter, FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER))
+
+        thumbnail = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(Color.DKGRAY)
+            setOnClickListener { openLast() }
+        }
+        bottom.addView(
+            thumbnail,
+            FrameLayout.LayoutParams(dp(56), dp(56), Gravity.START or Gravity.CENTER_VERTICAL)
+                .apply { leftMargin = dp(32) }
+        )
+
+        val flip = TextView(this).apply {
+            text = "Putar"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setBackgroundColor(Color.argb(90, 255, 255, 255))
+            setOnClickListener { flipCamera() }
+        }
+        bottom.addView(
+            flip,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.END or Gravity.CENTER_VERTICAL)
+                .apply { rightMargin = dp(32) }
+        )
+        root.addView(bottom, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+        return root
+    }
+
+    private fun updateLabels() {
+        val hasFlash = camera?.cameraInfo?.hasFlashUnit() ?: true
+        flashButton.text = if (hasFlash) "Flash: ${flashNames[flashIndex]}" else "Flash: -"
+        flashButton.alpha = if (hasFlash) 1f else 0.4f
+        timerButton.text = "Timer: ${timerNames[timerIndex]}"
+        gridButton.text = "Grid: ${if (gridOn) "Nyala" else "Mati"}"
+        gradeButton.text = "Warna: ${if (gradeOn) "iPhone" else "Asli"}"
+    }
+
+    private fun updateStatus() {
+        if (pending > 0) {
+            statusLabel.text = "Memproses $pending foto..."
+            statusLabel.visibility = View.VISIBLE
+        } else {
+            statusLabel.visibility = View.GONE
+        }
+    }
+
+    private fun cycleFlash() {
+        if (camera?.cameraInfo?.hasFlashUnit() != true) return
+        flashIndex = (flashIndex + 1) % flashModes.size
+        imageCapture?.flashMode = flashModes[flashIndex]
+        updateLabels()
+    }
+
+    private fun cycleTimer() {
+        timerIndex = (timerIndex + 1) % timerValues.size
+        updateLabels()
+    }
+
+    private fun toggleGrid() {
+        gridOn = !gridOn
+        gridOverlay.visibility = if (gridOn) View.VISIBLE else View.GONE
+        updateLabels()
+    }
+
+    private fun toggleGrade() {
+        gradeOn = !gradeOn
+        updateLabels()
+    }
+
+    // ------------------------------------------------------------------
+    // Kamera
+    // ------------------------------------------------------------------
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            provider = future.get()
+            bindUseCases()
+        }, mainExecutor)
+    }
+
+    private fun bindUseCases() {
+        val cameraProvider = provider ?: return
+
+        val preview = Preview.Builder()
+            .setTargetAspectRatio(AspectRatio.RATIO_4_3)
+            .build()
+            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+
+        val capture = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setTargetAspectRatio(AspectRatio.RATIO_4_3)
+            .setFlashMode(flashModes[flashIndex])
+            .build()
+
+        val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+
+        try {
+            cameraProvider.unbindAll()
+            val boundCamera = cameraProvider.bindToLifecycle(this, selector, preview, capture)
+            camera = boundCamera
+            imageCapture = capture
+
+            zoomLive?.removeObserver(zoomObserver)
+            zoomLive = boundCamera.cameraInfo.zoomState
+            zoomLive?.observe(this, zoomObserver)
+
+            if (!boundCamera.cameraInfo.hasFlashUnit()) {
+                capture.flashMode = ImageCapture.FLASH_MODE_OFF
+            }
+            lockLabel.visibility = View.GONE
+            focusRing.clear()
+            updateLabels()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Gagal membuka kamera: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun flipCamera() {
+        countDown?.cancel()
+        countDown = null
+        countdownText.visibility = View.GONE
+        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
+            CameraSelector.LENS_FACING_FRONT
+        } else {
+            CameraSelector.LENS_FACING_BACK
+        }
+        bindUseCases()
+    }
+
+    private fun toggleQuickZoom() {
+        val cam = camera ?: return
+        val state = cam.cameraInfo.zoomState.value ?: return
+        val target = if (state.zoomRatio < 1.5f) 2f else 1f
+        cam.cameraControl.setZoomRatio(min(max(target, state.minZoomRatio), state.maxZoomRatio))
+    }
+
+    private fun setupPreviewTouch() {
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val cam = camera ?: return true
+                    val state = cam.cameraInfo.zoomState.value ?: return true
+                    val target = state.zoomRatio * detector.scaleFactor
+                    cam.cameraControl.setZoomRatio(
+                        min(max(target, state.minZoomRatio), state.maxZoomRatio)
                     )
-                    val equivalent = f * 43.27f / diag
-                    "%.2f mm (setara ~%.0f mm di 35mm)".format(f, equivalent)
-                } else {
-                    "%.2f mm".format(f)
+                    return true
                 }
             }
-            sb.appendLine("Focal length: $text")
-        }
+        )
+        val gestureDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
 
-        val pixels = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-        if (pixels != null) {
-            val mp = pixels.width.toLong() * pixels.height / 1_000_000.0
-            sb.appendLine("Sensor: ${pixels.width}x${pixels.height} (%.1f MP)".format(mp))
-        }
-
-        val apertures = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
-        if (apertures != null) {
-            sb.appendLine("Aperture: " + apertures.joinToString { a -> "f/$a" })
-        }
-
-        val iso = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-        if (iso != null) {
-            sb.appendLine("ISO: ${iso.lower} - ${iso.upper}")
-        }
-        val shutter = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        if (shutter != null) {
-            sb.appendLine("Shutter: ${shutter.lower / 1000} us - ${shutter.upper / 1_000_000} ms")
-        }
-
-        val ois = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-        sb.appendLine("OIS (stabilisasi optik): " + yn(ois != null && 1 in ois))
-        val eis = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
-        sb.appendLine("EIS (stabilisasi video): " + yn(eis != null && 1 in eis))
-        if (Build.VERSION.SDK_INT >= 33) {
-            sb.appendLine("Stabilisasi preview: " + yn(eis != null && 2 in eis))
-        }
-
-        val maxZoom = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
-        if (maxZoom != null) {
-            sb.appendLine("Zoom digital maks: ${maxZoom}x")
-        }
-        if (Build.VERSION.SDK_INT >= 30) {
-            val zoomRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-            if (zoomRange != null) {
-                sb.appendLine("Rentang zoom ratio: ${zoomRange.lower}x - ${zoomRange.upper}x")
-            }
-        }
-
-        val flash = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE)
-        sb.appendLine("Flash: " + yn(flash == true))
-
-        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        if (map != null) {
-            val formats = map.outputFormats
-            val heic = if (Build.VERSION.SDK_INT >= 28) {
-                " HEIC=${yn(ImageFormat.HEIC in formats)}"
-            } else {
-                ""
-            }
-            sb.appendLine(
-                "Format keluaran: JPEG=${yn(ImageFormat.JPEG in formats)} " +
-                    "YUV=${yn(ImageFormat.YUV_420_888 in formats)} " +
-                    "RAW=${yn(ImageFormat.RAW_SENSOR in formats)}" + heic
-            )
-            sb.appendLine("Resolusi JPEG maks: ${maxSize(map.getOutputSizes(ImageFormat.JPEG))}")
-            if (ImageFormat.RAW_SENSOR in formats) {
-                sb.appendLine(
-                    "Resolusi RAW maks: ${maxSize(map.getOutputSizes(ImageFormat.RAW_SENSOR))}"
-                )
-            }
-            sb.appendLine(
-                "Resolusi video maks: ${maxSize(map.getOutputSizes(MediaRecorder::class.java))}"
-            )
-
-            val highSpeed = map.highSpeedVideoSizes
-            if (highSpeed != null && highSpeed.isNotEmpty()) {
-                sb.appendLine("High-speed video (slo-mo):")
-                for (size in highSpeed) {
-                    val ranges = map.getHighSpeedVideoFpsRangesFor(size)
-                    val text = ranges.joinToString { "${it.lower}-${it.upper}" }
-                    sb.appendLine("  ${size.width}x${size.height}: $text fps")
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    focusAt(e.x, e.y, false)
+                    return true
                 }
-            } else {
-                sb.appendLine("High-speed video (slo-mo): tidak tersedia")
+
+                override fun onLongPress(e: MotionEvent) {
+                    focusAt(e.x, e.y, true)
+                }
             }
+        )
+        previewView.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            if (!scaleDetector.isInProgress) gestureDetector.onTouchEvent(event)
+            true
         }
     }
 
-    private fun maxSize(sizes: Array<Size>?): String {
-        val best = sizes?.maxByOrNull { it.width.toLong() * it.height } ?: return "-"
-        return "${best.width}x${best.height}"
+    private fun focusAt(x: Float, y: Float, lock: Boolean) {
+        val cam = camera ?: return
+        val point = previewView.meteringPointFactory.createPoint(x, y)
+        val builder = FocusMeteringAction.Builder(
+            point,
+            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+        )
+        if (lock) {
+            builder.disableAutoCancel()
+        } else {
+            builder.setAutoCancelDuration(3, TimeUnit.SECONDS)
+        }
+        cam.cameraControl.startFocusAndMetering(builder.build())
+        focusRing.show(x, y, lock)
+        lockLabel.visibility = if (lock) View.VISIBLE else View.GONE
     }
 
-    private fun yn(value: Boolean) = if (value) "ya" else "tidak"
+    // ------------------------------------------------------------------
+    // Pengambilan foto
+    // ------------------------------------------------------------------
 
-    companion object {
-        private val CAPS = mapOf(
-            0 to "BACKWARD_COMPATIBLE",
-            1 to "MANUAL_SENSOR",
-            2 to "MANUAL_POST_PROCESSING",
-            3 to "RAW",
-            4 to "PRIVATE_REPROCESSING",
-            5 to "READ_SENSOR_SETTINGS",
-            6 to "BURST_CAPTURE",
-            7 to "YUV_REPROCESSING",
-            8 to "DEPTH_OUTPUT",
-            9 to "CONSTRAINED_HIGH_SPEED_VIDEO",
-            10 to "MOTION_TRACKING",
-            11 to "LOGICAL_MULTI_CAMERA",
-            12 to "MONOCHROME",
-            13 to "SECURE_IMAGE_DATA",
-            14 to "SYSTEM_CAMERA",
-            15 to "OFFLINE_PROCESSING",
-            16 to "ULTRA_HIGH_RESOLUTION_SENSOR",
-            17 to "REMOSAIC_REPROCESSING",
-            18 to "DYNAMIC_RANGE_TEN_BIT",
-            19 to "STREAM_USE_CASE",
-            20 to "COLOR_SPACE_PROFILES"
+    private fun onShutterClick() {
+        if (imageCapture == null) return
+
+        // Tap saat hitung mundur berjalan = batal
+        if (countDown != null) {
+            countDown?.cancel()
+            countDown = null
+            countdownText.visibility = View.GONE
+            return
+        }
+
+        val seconds = timerValues[timerIndex]
+        if (seconds == 0) {
+            capture()
+            return
+        }
+        countdownText.visibility = View.VISIBLE
+        countDown = object : CountDownTimer(seconds * 1000L, 1000L) {
+            override fun onTick(millisUntilFinished: Long) {
+                countdownText.text = ((millisUntilFinished + 999L) / 1000L).toString()
+            }
+
+            override fun onFinish() {
+                countdownText.visibility = View.GONE
+                countDown = null
+                capture()
+            }
+        }.start()
+    }
+
+    private fun capture() {
+        val ic = imageCapture ?: return
+        val grade = gradeOn
+        ic.takePicture(
+            cameraExecutor,
+            object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val rotation = image.imageInfo.rotationDegrees
+                    val bytes = try {
+                        val buffer = image.planes[0].buffer
+                        val data = ByteArray(buffer.remaining())
+                        buffer.get(data)
+                        data
+                    } finally {
+                        image.close()
+                    }
+                    runOnUiThread {
+                        pending++
+                        updateStatus()
+                    }
+                    processExecutor.execute { processAndSave(bytes, rotation, grade) }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    runOnUiThread {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Gagal mengambil foto: ${exception.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
         )
     }
+
+    private fun processAndSave(bytes: ByteArray, rotation: Int, grade: Boolean) {
+        var source: Bitmap? = null
+        var output: Bitmap? = null
+        var savedUri: Uri? = null
+        var thumb: Bitmap? = null
+        var error: String? = null
+
+        try {
+            val options = BitmapFactory.Options().apply { inMutable = true }
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                ?: throw IllegalStateException("foto tidak bisa dibaca")
+            source = decoded
+
+            if (grade) Grading.process(decoded)
+
+            val result = if (rotation != 0) {
+                val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            } else {
+                decoded
+            }
+            output = result
+
+            savedUri = saveBitmap(result)
+
+            val ratio = 160f / max(result.width, result.height).toFloat()
+            thumb = Bitmap.createScaledBitmap(
+                result,
+                max(1, (result.width * ratio).toInt()),
+                max(1, (result.height * ratio).toInt()),
+                true
+            )
+        } catch (t: Throwable) {
+            error = t.message ?: t.javaClass.simpleName
+        } finally {
+            val out = output
+            val src = source
+            if (out != null && out !== src) out.recycle()
+            src?.recycle()
+        }
+
+        val uri = savedUri
+        val thumbBitmap = thumb
+        val message = error
+        runOnUiThread {
+            pending = max(0, pending - 1)
+            updateStatus()
+            if (uri != null) {
+                lastUri = uri
+                if (thumbBitmap != null) thumbnail.setImageBitmap(thumbBitmap)
+            } else {
+                Toast.makeText(
+                    this,
+                    "Gagal menyimpan foto: ${message ?: "tidak diketahui"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun saveBitmap(bitmap: Bitmap): Uri? {
+        val name = "CAM_" +
+            SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date()) + ".jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamProjek")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val resolver = contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return null
+
+        val ok = try {
+            resolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            } ?: false
+        } catch (e: Exception) {
+            false
+        }
+        if (!ok) {
+            resolver.delete(uri, null, null)
+            return null
+        }
+
+        values.clear()
+        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        return uri
+    }
+
+    private fun openLast() {
+        val uri = lastUri ?: return
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "image/jpeg")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            )
+        } catch (e: Exception) {
+            Toast.makeText(this, "Tidak ada aplikasi galeri", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Sensor level
+    // ------------------------------------------------------------------
+
+    override fun onSensorChanged(event: SensorEvent) {
+        gx = gx * 0.8f + event.values[0] * 0.2f
+        gy = gy * 0.8f + event.values[1] * 0.2f
+        gz = gz * 0.8f + event.values[2] * 0.2f
+
+        val tilt = Math.toDegrees(atan2(-gx.toDouble(), gy.toDouble())).toFloat()
+        val base = Math.round(tilt / 90f) * 90f
+        val offAxis = abs(tilt - base)
+        levelView.update(tilt, abs(gz) < 5f && offAxis < 12f)
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 }
