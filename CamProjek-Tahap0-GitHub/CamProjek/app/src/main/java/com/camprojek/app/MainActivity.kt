@@ -17,6 +17,7 @@ import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Bundle
 import android.os.CountDownTimer
+import android.os.Environment
 import android.provider.MediaStore
 import android.util.Size
 import android.view.GestureDetector
@@ -48,6 +49,7 @@ import androidx.camera.core.UseCase
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
@@ -58,6 +60,7 @@ import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -135,6 +138,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var torchOn = false
     private var stabilizationOn = false
     private var recordingHasAudio = false
+    private var currentVideoFile: File? = null
     private var audioRetried = false
     private var paused = false
     private var qualityChosen: Quality = Quality.FHD
@@ -899,17 +903,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun startRecording(allowAudio: Boolean = true) {
         val vc = videoCapture ?: return
         val name = "VID_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, name)
-            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/CamProjek")
-        }
-        val outputOptions = MediaStoreOutputOptions.Builder(
-            contentResolver,
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        ).setContentValues(values).build()
+        val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: cacheDir
+        dir.mkdirs()
+        val file = File(dir, "$name.mp4")
+        currentVideoFile = file
+        val outputOptions = FileOutputOptions.Builder(file).build()
 
         var pendingRecording = vc.output.prepareRecording(this, outputOptions)
-        if (allowAudio) audioRetried = false
         recordingHasAudio = false
         if (allowAudio &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -963,6 +963,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     startRecording(allowAudio = false)
                 } else if (event.hasError()) {
                     audioRetried = false
+                    currentVideoFile?.delete()
                     val detail = "kode ${event.error}, penyebab: " +
                         (event.cause?.let { it.javaClass.simpleName + ": " + it.message } ?: "tidak ada") +
                         ", kualitas: ${qualityName(qualityChosen)}, stabil: $stabilizationOn" +
@@ -978,15 +979,55 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         Toast.LENGTH_LONG
                     ).show()
                 } else {
-                    val uri = event.outputResults.outputUri
-                    lastUri = uri
-                    lastIsVideo = true
-                    loadVideoThumbnail(uri)
-                    Toast.makeText(this, "Video tersimpan di Movies/CamProjek", Toast.LENGTH_SHORT).show()
                     audioRetried = false
+                    val file = currentVideoFile
+                    if (file != null && file.exists()) saveVideoToGallery(file)
                 }
             }
             else -> {}
+        }
+    }
+
+    private fun saveVideoToGallery(file: File) {
+        processExecutor.execute {
+            var resultUri: Uri? = null
+            var failure: String? = null
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/CamProjek")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val resolver = contentResolver
+                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: throw java.io.IOException("Gagal membuat entri galeri")
+                resolver.openOutputStream(uri)?.use { out ->
+                    file.inputStream().use { input -> input.copyTo(out) }
+                } ?: throw java.io.IOException("Gagal membuka tujuan galeri")
+                val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+                file.delete()
+                resultUri = uri
+            } catch (e: Exception) {
+                failure = e.javaClass.simpleName + ": " + e.message
+            }
+            val uriFinal = resultUri
+            val failFinal = failure
+            runOnUiThread {
+                if (uriFinal != null) {
+                    lastUri = uriFinal
+                    lastIsVideo = true
+                    loadVideoThumbnail(uriFinal)
+                    Toast.makeText(this, "Video tersimpan di Movies/CamProjek", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Video terekam tapi gagal disalin ke galeri ($failFinal). File ada di: ${file.absolutePath}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
         }
     }
 
