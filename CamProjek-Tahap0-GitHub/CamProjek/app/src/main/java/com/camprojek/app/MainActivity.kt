@@ -37,6 +37,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -108,7 +109,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var fpsButton: TextView
     private lateinit var topBar2: LinearLayout
     private lateinit var glButton: TextView
-    private lateinit var cineButton: TextView
+    private lateinit var modeCinema: TextView
+    private lateinit var cineControls: LinearLayout
+    private lateinit var blurLabel: TextView
+    private lateinit var engineButton: TextView
+    private var accurateOn = false
+    private var blurPercent = 60
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
     private lateinit var sideButton: TextView
@@ -173,6 +179,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val camStateObserver = Observer<CameraState> { state ->
         if (state.error != null && videoMode && glOn) {
             glOn = false
+            cinematicOn = false
+            applyModeUi()
             Toast.makeText(this, "Mode GL gagal dijalankan, kembali ke mode biasa", Toast.LENGTH_LONG).show()
             updateLabels()
             bindUseCases()
@@ -312,16 +320,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         stabButton = topButton { toggleStabilization() }
         fpsButton = topButton { cycleFps() }
         glButton = topButton { toggleGl() }
-        cineButton = topButton { toggleCinematic() }
-        cineButton.setOnLongClickListener {
-            glProcessor.debugMask = !glProcessor.debugMask
-            Toast.makeText(
-                this,
-                if (glProcessor.debugMask) "Mode lihat masker: nyala (putih = orang)" else "Mode lihat masker: mati",
-                Toast.LENGTH_SHORT
-            ).show()
-            true
-        }
         val topButtons = listOf(flashButton, timerButton, gridButton, gradeButton)
         for (button in topButtons) {
             topBar.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
@@ -334,8 +332,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
         }
-        for (button in listOf(qualityButton, fpsButton, stabButton, glButton, cineButton)) {
-            button.textSize = 11f
+        for (button in listOf(qualityButton, fpsButton, stabButton, glButton)) {
             topBar2.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
         }
         root.addView(topBar2, LinearLayout.LayoutParams(MATCH, dp(40)))
@@ -370,6 +367,53 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             zoomLabel,
             FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
                 .apply { bottomMargin = dp(12) }
+        )
+
+        // Kontrol mode sinema: mesin pengenal dan tingkat blur
+        engineButton = TextView(this).apply {
+            text = "Mesin: Cepat"
+            setTextColor(YELLOW)
+            textSize = 12f
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setOnClickListener { toggleEngine() }
+        }
+        blurLabel = TextView(this).apply {
+            text = "Blur 60%"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        val blurSeek = SeekBar(this).apply {
+            max = 100
+            progress = blurPercent
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
+                    blurPercent = value
+                    blurLabel.text = "Blur $value%"
+                    glProcessor.blurStrength = value / 100f
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+        cineControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(120, 0, 0, 0))
+            visibility = View.GONE
+            addView(engineButton, LinearLayout.LayoutParams(WRAP, WRAP))
+            addView(blurLabel, LinearLayout.LayoutParams(WRAP, WRAP))
+            addView(blurSeek, LinearLayout.LayoutParams(0, WRAP, 1f))
+        }
+        previewFrame.addView(
+            cineControls,
+            FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM)
+                .apply {
+                    bottomMargin = dp(52)
+                    leftMargin = dp(8)
+                    rightMargin = dp(8)
+                }
         )
 
         countdownText = TextView(this).apply {
@@ -438,17 +482,33 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         modePhoto = TextView(this).apply {
             text = "FOTO"
             textSize = 13f
-            setPadding(dp(18), dp(6), dp(18), dp(6))
-            setOnClickListener { setMode(false) }
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setOnClickListener { setMode(0) }
         }
         modeVideo = TextView(this).apply {
             text = "VIDEO"
             textSize = 13f
-            setPadding(dp(18), dp(6), dp(18), dp(6))
-            setOnClickListener { setMode(true) }
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setOnClickListener { setMode(1) }
+        }
+        modeCinema = TextView(this).apply {
+            text = "SINEMA"
+            textSize = 13f
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setOnClickListener { setMode(2) }
+            setOnLongClickListener {
+                glProcessor.debugMask = !glProcessor.debugMask
+                Toast.makeText(
+                    this@MainActivity,
+                    if (glProcessor.debugMask) "Mode lihat masker: nyala (putih = tajam)" else "Mode lihat masker: mati",
+                    Toast.LENGTH_SHORT
+                ).show()
+                true
+            }
         }
         modeRow.addView(modePhoto)
         modeRow.addView(modeVideo)
+        modeRow.addView(modeCinema)
         bottomBar.addView(
             modeRow,
             FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
@@ -503,8 +563,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
         topBar2.visibility = if (videoMode) View.VISIBLE else View.GONE
-        modePhoto.setTextColor(if (videoMode) Color.WHITE else YELLOW)
-        modeVideo.setTextColor(if (videoMode) YELLOW else Color.WHITE)
+        modePhoto.setTextColor(if (!videoMode) YELLOW else Color.WHITE)
+        modeVideo.setTextColor(if (videoMode && !cinematicOn) YELLOW else Color.WHITE)
+        modeCinema.setTextColor(if (cinematicOn) YELLOW else Color.WHITE)
+        cineControls.visibility = if (cinematicOn) View.VISIBLE else View.GONE
         shutter.state = if (videoMode) ShutterView.VIDEO else ShutterView.PHOTO
         updateSideButton()
     }
@@ -528,7 +590,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         stabButton.text = "Stabil: ${if (stabilizationOn) "Nyala" else "Mati"}"
         fpsButton.text = "FPS: $fpsChosen"
         glButton.text = "GL: ${if (glOn) "Nyala" else "Mati"}"
-        cineButton.text = "Sinema: ${if (cinematicOn) "Nyala" else "Mati"}"
     }
 
     private fun updateSideButton() {
@@ -614,18 +675,26 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
     private fun toggleGl() {
         if (recording != null) return
+        if (cinematicOn) {
+            Toast.makeText(this, "Mode Sinema memakai GL, tidak bisa dimatikan", Toast.LENGTH_SHORT).show()
+            return
+        }
         glOn = !glOn
-        if (!glOn) cinematicOn = false
         updateLabels()
         bindUseCases()
     }
 
-    private fun toggleCinematic() {
-        if (recording != null) return
-        cinematicOn = !cinematicOn
-        if (cinematicOn) glOn = true
-        updateLabels()
-        bindUseCases()
+    private fun toggleEngine() {
+        accurateOn = !accurateOn
+        glProcessor.accurate = accurateOn
+        engineButton.text = if (accurateOn) "Mesin: Akurat" else "Mesin: Cepat"
+        if (accurateOn) {
+            Toast.makeText(
+                this,
+                "Akurat: mengenali orang dan benda, lebih lambat. Pertama kali butuh internet untuk mengunduh model.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun cycleFps() {
@@ -656,7 +725,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             else -> lines.add("Warna $gradeName: tidak diterapkan HP")
         }
         lines.add("OIS (optik): ${if (oisSupported) "ada" else "tidak ada"}")
-        if (cinematicOn) lines.add("Sinema aktif: orang otomatis; tahan layar = kunci objek (tahan tombol Sinema = lihat masker)")
+        if (cinematicOn) lines.add("Sinema: orang otomatis, tahan layar = kunci objek (tahan tulisan SINEMA = lihat masker)")
         if (fpsActual > 0) lines.add("FPS aktual: sekitar $fpsActual")
         lines.add("FPS yang dilaporkan HP: $fpsInfo")
         statusLabel.text = lines.joinToString("\n")
@@ -713,10 +782,22 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         bindUseCases()
     }
 
-    private fun setMode(video: Boolean) {
-        if (recording != null || videoMode == video) return
+    /** 0 = foto, 1 = video, 2 = sinema (video dengan blur latar). */
+    private fun setMode(mode: Int) {
+        if (recording != null) return
+        val video = mode != 0
+        val cine = mode == 2
+        if (videoMode == video && cinematicOn == cine) return
         cancelCountdown()
+        val wasCine = cinematicOn
         videoMode = video
+        cinematicOn = cine
+        if (cine) {
+            glOn = true
+        } else if (wasCine) {
+            glOn = false
+            glProcessor.clearSubject()
+        }
         torchOn = false
         if (video && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -887,6 +968,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             cameraProvider.unbindAll()
             val boundCamera = if (videoMode && glOn) {
                 glProcessor.cinematic = cinematicOn
+                glProcessor.blurStrength = blurPercent / 100f
+                glProcessor.accurate = accurateOn
+                glProcessor.onNote = { note ->
+                    runOnUiThread { Toast.makeText(this, note, Toast.LENGTH_LONG).show() }
+                }
                 glProcessor.mode = when {
                     !gradeOn -> GlVideoProcessor.MODE_OFF
                     logOn -> GlVideoProcessor.MODE_LOG
@@ -929,6 +1015,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             Toast.makeText(this, "Gagal membuka kamera: ${e.message}", Toast.LENGTH_LONG).show()
             if (videoMode && glOn) {
                 cinematicOn = false
+                applyModeUi()
                 // Mode GL gagal dibuka: kembali ke jalur biasa
                 glOn = false
                 Toast.makeText(this, "Mode GL tidak bisa dibuka di HP ini, kembali ke mode biasa", Toast.LENGTH_LONG).show()
