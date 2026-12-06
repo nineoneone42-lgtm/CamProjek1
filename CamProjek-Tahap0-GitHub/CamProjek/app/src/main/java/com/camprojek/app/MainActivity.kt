@@ -656,7 +656,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             else -> lines.add("Warna $gradeName: tidak diterapkan HP")
         }
         lines.add("OIS (optik): ${if (oisSupported) "ada" else "tidak ada"}")
-        if (cinematicOn) lines.add("Sinema: blur latar aktif (tahan tombol Sinema untuk lihat masker)")
+        if (cinematicOn) lines.add("Sinema aktif: orang otomatis; tahan layar = kunci objek (tahan tombol Sinema = lihat masker)")
         if (fpsActual > 0) lines.add("FPS aktual: sekitar $fpsActual")
         lines.add("FPS yang dilaporkan HP: $fpsInfo")
         statusLabel.text = lines.joinToString("\n")
@@ -921,6 +921,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 newImageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
             }
             lockLabel.visibility = View.GONE
+            if (glOn) glProcessor.clearSubject()
             focusRing.clear()
             updateLabels()
             if (videoMode) updateEisLabel() else updateStatus()
@@ -1025,6 +1026,24 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         cam.cameraControl.startFocusAndMetering(builder.build())
         focusRing.show(x, y, lock)
         lockLabel.visibility = if (lock) View.VISIBLE else View.GONE
+        if (videoMode && cinematicOn && glOn) {
+            if (lock) {
+                // Tahan layar: objek di titik ini tetap tajam, sisanya diburamkan
+                val pw = previewView.width.toFloat()
+                val ph = previewView.height.toFloat()
+                val contentW = min(pw, ph * 9f / 16f)
+                val contentH = contentW * 16f / 9f
+                val offX = (pw - contentW) / 2f
+                val offY = (ph - contentH) / 2f
+                val u = ((x - offX) / contentW).coerceIn(0f, 1f)
+                val v = ((y - offY) / contentH).coerceIn(0f, 1f)
+                glProcessor.setSubject(u, v)
+                lockLabel.text = "OBJEK DIKUNCI (SINEMA)"
+            } else {
+                glProcessor.clearSubject()
+                lockLabel.text = "TITIK FOKUS DIKUNCI"
+            }
+        }
     }
 
     // ------------------------------------------------------------------
