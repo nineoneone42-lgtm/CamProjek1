@@ -1,5 +1,6 @@
 package com.camprojek.app
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
@@ -30,6 +31,10 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import org.tensorflow.lite.DataType
+import org.tensorflow.lite.Interpreter
+import org.tensorflow.lite.gpu.GpuDelegate
 import kotlin.math.abs
 
 private const val VERTEX_SHADER = """
@@ -65,6 +70,7 @@ uniform sampler2D uImg;
 uniform sampler2D uMask;
 uniform mat4 uMaskInv;
 uniform vec2 uTexel;
+uniform float uUseInv;
 void main() {
     vec3 c0 = texture2D(uImg, vTexCoord).rgb;
     float sumW = 0.0;
@@ -74,7 +80,9 @@ void main() {
             vec2 t = vTexCoord + vec2(float(i), float(j)) * uTexel * 2.0;
             vec3 c = texture2D(uImg, t).rgb;
             vec2 f = (uMaskInv * vec4(t, 0.0, 1.0)).xy;
-            float m = texture2D(uMask, vec2(f.x, 1.0 - f.y)).r;
+            vec2 mc = vec2(f.x, 1.0 - f.y);
+            if (uUseInv < 0.5) mc = t;
+            float m = texture2D(uMask, mc).r;
             vec3 d = c - c0;
             float w = exp(-dot(d, d) * 40.0) * exp(-float(i * i + j * j) * 0.06);
             sumW += w;
@@ -93,8 +101,10 @@ varying vec2 vTexCoord;
 uniform sampler2D uImg;
 uniform sampler2D uMaskR;
 uniform float uStrength;
+uniform float uLo;
+uniform float uHi;
 void main() {
-    float m = smoothstep(0.30, 0.70, texture2D(uMaskR, vTexCoord).r);
+    float m = smoothstep(uLo, uHi, texture2D(uMaskR, vTexCoord).r);
     m = mix(1.0, m, uStrength);
     float bgw = 1.0 - m;
     gl_FragColor = vec4(texture2D(uImg, vTexCoord).rgb * bgw, bgw);
@@ -144,6 +154,8 @@ uniform samplerExternalOES sTex;
 uniform sampler2D uBlur;
 uniform sampler2D uMaskR;
 uniform float uStrength;
+uniform float uLo;
+uniform float uHi;
 uniform int uMode;
 uniform int uCine;
 
@@ -158,7 +170,7 @@ void main() {
     vec3 c = texture2D(sTex, vTexCoord).rgb;
 
     if (uCine > 0) {
-        float m = smoothstep(0.30, 0.70, texture2D(uMaskR, vTexCoord).r);
+        float m = smoothstep(uLo, uHi, texture2D(uMaskR, vTexCoord).r);
         if (uCine == 2) {
             gl_FragColor = vec4(vec3(m), 1.0);
             return;
@@ -260,7 +272,7 @@ private fun deleteFbo(f: Fbo?) {
  * - Cinematic: blur latar belakang. Sumber masker: orang (ML Kit) atau objek yang dikunci (tahan layar).
  * - Tepi masker dihaluskan mengikuti tepi gambar, dan latar diburamkan tanpa warna orang (tanpa halo).
  */
-class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListener {
+class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListener {
 
     companion object {
         const val MODE_OFF = 0
@@ -286,12 +298,14 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     @Volatile
     var blurStrength: Float = 0.6f
 
-    /** false = mesin cepat (orang saja); true = mesin akurat (orang dan benda, lebih lambat). */
+    /** 0 = cepat (orang saja), 1 = akurat (orang dan benda), 2 = kedalaman (MiDaS, berat). */
     @Volatile
-    var accurate: Boolean = false
+    var engine: Int = 0
         set(value) {
             field = value
             accurateFailures = 0
+            depthFailures = 0
+            depthNoteShown = false
         }
 
     /** Pesan singkat untuk ditampilkan ke pengguna (dipanggil dari thread GL). */
@@ -307,6 +321,17 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     fun setSubject(u: Float, v: Float) {
         subjectU = u
         subjectV = v
+    }
+
+    // Titik fokus untuk mesin kedalaman: 0..1 pada tampilan preview (v ke bawah)
+    @Volatile
+    private var focusU = 0.5f
+    @Volatile
+    private var focusV = 0.5f
+
+    fun setFocus(u: Float, v: Float) {
+        focusU = u
+        focusV = v
     }
 
     fun clearSubject() {
@@ -347,6 +372,11 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     private var locRefineMask = 0
     private var locRefineInv = 0
     private var locRefineTexel = 0
+    private var locRefineUseInv = 0
+    private var locPremultLo = 0
+    private var locPremultHi = 0
+    private var locMainLo = 0
+    private var locMainHi = 0
     private var locPremultImg = 0
     private var locPremultMask = 0
     private var locPremultStrength = 0
@@ -362,7 +392,8 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
 
     // ---- cinematic ----
     private var fboC: Fbo? = null   // frame kecil dari kamera
-    private var fboR: Fbo? = null   // masker yang sudah dihaluskan
+    private var fboR: Fbo? = null   // masker tahap 1
+    private var fboR2: Fbo? = null  // masker final (dihaluskan dua kali)
     private var fboP1: Fbo? = null  // latar (premult) + hasil blur
     private var fboP2: Fbo? = null
     private var maskFbo: Fbo? = null
@@ -426,12 +457,14 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             val size = request.resolution
             deleteFbo(fboC)
             deleteFbo(fboR)
+            deleteFbo(fboR2)
             deleteFbo(fboP1)
             deleteFbo(fboP2)
             val rw = maxOf(64, size.width / 3)
             val rh = maxOf(64, size.height / 3)
             fboC = createFbo(rw, rh)
             fboR = createFbo(rw, rh)
+            fboR2 = createFbo(rw, rh)
             fboP1 = createFbo(rw, rh)
             fboP2 = createFbo(rw, rh)
 
@@ -520,6 +553,8 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         progBlur?.let { drawQuad(it, false) }
     }
 
+    private fun depthEngineOn(): Boolean = engine == 2 && depthFailures < 3 && !subjectActive
+
     /** Menyiapkan masker halus dan peta blur latar untuk frame ini. */
     private fun renderCinematicMaps(previewMatrix: FloatArray) {
         val copy = progCopy ?: return
@@ -529,9 +564,13 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         val spiral = progSpiral ?: return
         val c = fboC ?: return
         val r = fboR ?: return
+        val r2 = fboR2 ?: return
         val p1 = fboP1 ?: return
         val p2 = fboP2 ?: return
         val strength = blurStrength.coerceIn(0f, 1f)
+        val depthOn = depthEngineOn()
+        val lo = if (depthOn) 0.02f else 0.30f
+        val hi = if (depthOn) 0.98f else 0.70f
 
         Matrix.invertM(maskInv, 0, previewMatrix, 0)
 
@@ -543,16 +582,24 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         GLES20.glUniformMatrix4fv(copy.uTexMatrix, 1, false, identity, 0)
         drawQuad(copy, false)
 
-        // 2) Haluskan masker mengikuti tepi gambar
-        target(r)
+        // 2) Haluskan masker kasar mengikuti tepi gambar (dua putaran: tepi makin menempel)
         GLES20.glUseProgram(refine.id)
+        GLES20.glUniformMatrix4fv(refine.uTexMatrix, 1, false, identity, 0)
+        GLES20.glUniform2f(locRefineTexel, 1f / r.w, 1f / r.h)
+        target(r)
         bind2d(0, c.tex)
         GLES20.glUniform1i(locRefineImg, 0)
         bind2d(1, maskTex)
         GLES20.glUniform1i(locRefineMask, 1)
         GLES20.glUniformMatrix4fv(locRefineInv, 1, false, maskInv, 0)
-        GLES20.glUniform2f(locRefineTexel, 1f / r.w, 1f / r.h)
-        GLES20.glUniformMatrix4fv(refine.uTexMatrix, 1, false, identity, 0)
+        GLES20.glUniform1f(locRefineUseInv, 1f)
+        drawQuad(refine, false)
+
+        target(r2)
+        bind2d(0, c.tex)
+        bind2d(1, r.tex)
+        GLES20.glUniformMatrix4fv(locRefineInv, 1, false, identity, 0)
+        GLES20.glUniform1f(locRefineUseInv, 0f)
         drawQuad(refine, false)
 
         // 3) Lembutkan peralihan tajam ke blur (makin kuat blur, makin lebar peralihannya)
@@ -560,17 +607,19 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         GLES20.glUniformMatrix4fv(blur.uTexMatrix, 1, false, identity, 0)
         GLES20.glUniform1i(locBlurTex, 0)
         val feather = 0.8f + 2.2f * strength
-        gaussPass(r, p2, true, feather)
-        gaussPass(p2, r, false, feather)
+        gaussPass(r2, p2, true, feather)
+        gaussPass(p2, r2, false, feather)
 
-        // 4) Latar tanpa warna orang
+        // 4) Latar tanpa warna subjek
         target(p1)
         GLES20.glUseProgram(premult.id)
         bind2d(0, c.tex)
         GLES20.glUniform1i(locPremultImg, 0)
-        bind2d(1, r.tex)
+        bind2d(1, r2.tex)
         GLES20.glUniform1i(locPremultMask, 1)
         GLES20.glUniform1f(locPremultStrength, cineStrength)
+        GLES20.glUniform1f(locPremultLo, lo)
+        GLES20.glUniform1f(locPremultHi, hi)
         GLES20.glUniformMatrix4fv(premult.uTexMatrix, 1, false, identity, 0)
         drawQuad(premult, false)
 
@@ -665,7 +714,11 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     }
 
     private fun submitSegmentation(bitmap: Bitmap) {
-        if (accurate && accurateFailures < 3) {
+        if (engine == 2 && depthFailures < 3) {
+            submitDepth(bitmap)
+            return
+        }
+        if (engine == 1 && accurateFailures < 3) {
             submitAccurate(bitmap)
             return
         }
@@ -682,6 +735,238 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         seg.process(InputImage.fromBitmap(bitmap, 0))
             .addOnSuccessListener(executor) { mask -> handleMask(mask) }
             .addOnFailureListener(executor) { segBusy = false }
+    }
+
+    // ------------------------------------------------------------------
+    // Mesin kedalaman (MiDaS, TensorFlow Lite) - berjalan di thread sendiri
+    // ------------------------------------------------------------------
+
+    private val depthExecutor = Executors.newSingleThreadExecutor()
+    private var interpreter: Interpreter? = null
+    private var gpuDelegate: GpuDelegate? = null
+    private var modelBuffer: ByteBuffer? = null
+    private var depthInBuf: ByteBuffer? = null
+    private var depthOutBuf: ByteBuffer? = null
+    private var inW = 0
+    private var inH = 0
+    private var inChannelsFirst = false
+    private var inIsFloat = true
+    private var outSide = 0
+    private var forceCpu = false
+    @Volatile private var depthFailures = 0
+    private var depthNoteShown = false
+    private var depthMin = 0f
+    private var depthMax = 1f
+    private var depthHasRange = false
+    private var depthSmooth = FloatArray(0)
+
+    private class DepthResult(val values: FloatArray?, val side: Int, val error: Throwable?)
+
+    /** Dipanggil di thread kedalaman. */
+    private fun initDepth() {
+        if (interpreter != null) return
+        val modelFile = java.io.File(appContext.filesDir, "midas.tflite")
+        val bytes = if (modelFile.exists()) {
+            modelFile.readBytes()
+        } else {
+            appContext.assets.open("midas.tflite").use { it.readBytes() }
+        }
+        val model = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
+        model.put(bytes)
+        model.rewind()
+        modelBuffer = model
+
+        var itp: Interpreter? = null
+        if (!forceCpu) {
+            try {
+                val gd = GpuDelegate()
+                gpuDelegate = gd
+                itp = Interpreter(model, Interpreter.Options().addDelegate(gd))
+            } catch (t: Throwable) {
+                gpuDelegate?.close()
+                gpuDelegate = null
+                model.rewind()
+            }
+        }
+        val tflite: Interpreter = itp ?: Interpreter(model, Interpreter.Options().setNumThreads(4))
+
+        val inT = tflite.getInputTensor(0)
+        val shape = inT.shape()
+        inIsFloat = inT.dataType() == DataType.FLOAT32
+        if (shape.size == 4 && shape[3] == 3) {
+            inH = shape[1]
+            inW = shape[2]
+            inChannelsFirst = false
+        } else if (shape.size == 4 && shape[1] == 3) {
+            inH = shape[2]
+            inW = shape[3]
+            inChannelsFirst = true
+        } else {
+            tflite.close()
+            throw IllegalStateException("bentuk input model tidak dikenal")
+        }
+        val outT = tflite.getOutputTensor(0)
+        val n = outT.numElements()
+        val side = Math.sqrt(n.toDouble()).toInt()
+        if (side * side != n) {
+            tflite.close()
+            throw IllegalStateException("bentuk output model tidak dikenal")
+        }
+        outSide = side
+        depthInBuf = ByteBuffer.allocateDirect(inW * inH * 3 * (if (inIsFloat) 4 else 1))
+            .order(ByteOrder.nativeOrder())
+        depthOutBuf = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder())
+        interpreter = tflite
+    }
+
+    private fun closeDepthInterpreter() {
+        interpreter?.close()
+        interpreter = null
+        gpuDelegate?.close()
+        gpuDelegate = null
+    }
+
+    /** Dipanggil di thread kedalaman. */
+    private fun runDepth(src: Bitmap): FloatArray {
+        initDepth()
+        val itp = interpreter ?: throw IllegalStateException("model belum siap")
+        val scaled = Bitmap.createScaledBitmap(src, inW, inH, true)
+        val px = IntArray(inW * inH)
+        scaled.getPixels(px, 0, inW, 0, 0, inW, inH)
+        if (scaled !== src) scaled.recycle()
+
+        val inb = depthInBuf ?: throw IllegalStateException("buffer input")
+        inb.rewind()
+        val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
+        val std = floatArrayOf(0.229f, 0.224f, 0.225f)
+        if (!inChannelsFirst) {
+            for (p in px) {
+                val r = (p shr 16) and 255
+                val g = (p shr 8) and 255
+                val b = p and 255
+                if (inIsFloat) {
+                    inb.putFloat((r / 255f - mean[0]) / std[0])
+                    inb.putFloat((g / 255f - mean[1]) / std[1])
+                    inb.putFloat((b / 255f - mean[2]) / std[2])
+                } else {
+                    inb.put(r.toByte())
+                    inb.put(g.toByte())
+                    inb.put(b.toByte())
+                }
+            }
+        } else {
+            for (ch in 0 until 3) {
+                for (p in px) {
+                    val v = (p shr (16 - 8 * ch)) and 255
+                    if (inIsFloat) inb.putFloat((v / 255f - mean[ch]) / std[ch]) else inb.put(v.toByte())
+                }
+            }
+        }
+        inb.rewind()
+        val outb = depthOutBuf ?: throw IllegalStateException("buffer output")
+        outb.rewind()
+        itp.run(inb, outb)
+        outb.rewind()
+        val values = FloatArray(outSide * outSide)
+        outb.asFloatBuffer().get(values)
+        return values
+    }
+
+    private fun submitDepth(bitmap: Bitmap) {
+        segBusy = true
+        val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        depthExecutor.execute {
+            val result = try {
+                DepthResult(runDepth(copy), outSide, null)
+            } catch (t: Throwable) {
+                if (gpuDelegate != null && !forceCpu) {
+                    // GPU bermasalah: ulangi sekali dengan CPU
+                    forceCpu = true
+                    closeDepthInterpreter()
+                    try {
+                        DepthResult(runDepth(copy), outSide, null)
+                    } catch (t2: Throwable) {
+                        DepthResult(null, 0, t2)
+                    }
+                } else {
+                    DepthResult(null, 0, t)
+                }
+            } finally {
+                copy.recycle()
+            }
+            handler.post { handleDepth(result) }
+        }
+    }
+
+    private fun handleDepth(result: DepthResult) {
+        try {
+            val values = result.values
+            if (values == null) {
+                depthFailures = 3
+                if (!depthNoteShown) {
+                    depthNoteShown = true
+                    val missing = result.error is java.io.FileNotFoundException
+                    onNote?.invoke(
+                        if (missing) {
+                            "Model MiDaS belum ada. Ganti Mesin ke Kedalaman lagi lalu pilih file model .tflite-nya. Memakai mesin cepat."
+                        } else {
+                            "Mesin kedalaman gagal (${result.error?.message}). Memakai mesin cepat."
+                        }
+                    )
+                }
+                return
+            }
+            if (subjectActive) return
+            val side = result.side
+            val n = side * side
+
+            var mn = Float.MAX_VALUE
+            var mx = -Float.MAX_VALUE
+            for (v in values) {
+                if (v < mn) mn = v
+                if (v > mx) mx = v
+            }
+            if (!depthHasRange) {
+                depthMin = mn
+                depthMax = mx
+                depthHasRange = true
+            } else {
+                depthMin = depthMin * 0.7f + mn * 0.3f
+                depthMax = depthMax * 0.7f + mx * 0.3f
+            }
+            val range = maxOf(depthMax - depthMin, 0.000001f)
+            if (depthSmooth.size != n) {
+                depthSmooth = FloatArray(n) { ((values[it] - depthMin) / range).coerceIn(0f, 1f) }
+            } else {
+                for (i in 0 until n) {
+                    val d = ((values[i] - depthMin) / range).coerceIn(0f, 1f)
+                    depthSmooth[i] = depthSmooth[i] * 0.5f + d * 0.5f
+                }
+            }
+
+            // Kedalaman di titik fokus
+            val cx = (focusU * side).toInt().coerceIn(3, side - 4)
+            val cy = (focusV * side).toInt().coerceIn(3, side - 4)
+            var sum = 0f
+            for (j in -3..3) {
+                for (i in -3..3) sum += depthSmooth[(cy + j) * side + (cx + i)]
+            }
+            val focusDepth = sum / 49f
+
+            // Bidang fokus makin tipis saat blur dinaikkan
+            val strength = blurStrength.coerceIn(0f, 1f)
+            val t = 0.22f - 0.12f * strength
+            val sharp = FloatArray(n) {
+                val x = (abs(depthSmooth[it] - focusDepth) / t).coerceIn(0f, 1f)
+                1f - x * x * (3f - 2f * x)
+            }
+            applyMask(sharp, side, side, -1f)
+            depthFailures = 0
+        } catch (t: Throwable) {
+            // lewati hasil ini
+        } finally {
+            segBusy = false
+        }
     }
 
     private fun handleMask(mask: SegmentationMask) {
@@ -895,6 +1180,7 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         val useCine = cinematic && previewMatrix != null && fboR != null
         if (useCine) renderCinematicMaps(previewMatrix!!)
         val cineMode = if (!useCine) 0 else if (debugMask) 2 else 1
+        val depthOn = depthEngineOn()
 
         for ((index, entry) in list.withIndex()) {
             val output = entry.key
@@ -910,8 +1196,10 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             GLES20.glUniform1i(locMainTex, 0)
             bind2d(1, fboP2?.tex ?: 0)
             GLES20.glUniform1i(locMainBlur, 1)
-            bind2d(2, fboR?.tex ?: 0)
+            bind2d(2, fboR2?.tex ?: 0)
             GLES20.glUniform1i(locMainMaskR, 2)
+            GLES20.glUniform1f(locMainLo, if (depthOn) 0.02f else 0.30f)
+            GLES20.glUniform1f(locMainHi, if (depthOn) 0.98f else 0.70f)
             GLES20.glUniform1f(locMainStrength, cineStrength)
             GLES20.glUniform1i(locMainMode, mode)
             GLES20.glUniform1i(locMainCine, cineMode)
@@ -990,6 +1278,11 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             locRefineMask = refine.u("uMask")
             locRefineInv = refine.u("uMaskInv")
             locRefineTexel = refine.u("uTexel")
+            locRefineUseInv = refine.u("uUseInv")
+            locPremultLo = premult.u("uLo")
+            locPremultHi = premult.u("uHi")
+            locMainLo = main.u("uLo")
+            locMainHi = main.u("uHi")
             locPremultImg = premult.u("uImg")
             locPremultMask = premult.u("uMaskR")
             locPremultStrength = premult.u("uStrength")
@@ -1070,6 +1363,8 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             segmenter = null
             subjectSegmenter?.close()
             subjectSegmenter = null
+            depthExecutor.execute { closeDepthInterpreter() }
+            depthExecutor.shutdown()
             for ((output, eglSurface) in outputs.entries.toList()) {
                 EGL14.eglDestroySurface(display, eglSurface)
                 output.close()
