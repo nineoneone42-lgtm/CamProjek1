@@ -113,7 +113,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var cineControls: LinearLayout
     private lateinit var blurLabel: TextView
     private lateinit var engineButton: TextView
-    private var accurateOn = false
+    private var engineMode = 0
     private var blurPercent = 60
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
@@ -155,7 +155,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var logOn = false
     private var glOn = false
     private var cinematicOn = false
-    private val glProcessor: GlVideoProcessor by lazy { GlVideoProcessor() }
+    private val glProcessor: GlVideoProcessor by lazy { GlVideoProcessor(applicationContext) }
     private var oisSupported = false
     private var videoMode = false
     private var torchOn = false
@@ -232,6 +232,32 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     "Izin kamera ditolak. Aktifkan lewat Pengaturan > Aplikasi > Cam Projek.",
                     Toast.LENGTH_LONG
                 ).show()
+            }
+        }
+
+    private val modelPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                processExecutor.execute {
+                    val ok = try {
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            java.io.File(filesDir, "midas.tflite").outputStream().use { out ->
+                                input.copyTo(out)
+                            }
+                        }
+                        true
+                    } catch (e: Exception) {
+                        false
+                    }
+                    runOnUiThread {
+                        if (ok) {
+                            glProcessor.engine = engineMode
+                            Toast.makeText(this, "Model MiDaS tersimpan, siap dipakai", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this, "Gagal menyalin model MiDaS", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
             }
         }
 
@@ -372,6 +398,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         // Kontrol mode sinema: mesin pengenal dan tingkat blur
         engineButton = TextView(this).apply {
             text = "Mesin: Cepat"
+            minWidth = dp(112)
             setTextColor(YELLOW)
             textSize = 12f
             setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -684,16 +711,37 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         bindUseCases()
     }
 
+    private fun engineName(): String = when (engineMode) {
+        1 -> "Mesin: Akurat"
+        2 -> "Mesin: Kedalaman"
+        else -> "Mesin: Cepat"
+    }
+
     private fun toggleEngine() {
-        accurateOn = !accurateOn
-        glProcessor.accurate = accurateOn
-        engineButton.text = if (accurateOn) "Mesin: Akurat" else "Mesin: Cepat"
-        if (accurateOn) {
-            Toast.makeText(
+        engineMode = (engineMode + 1) % 3
+        glProcessor.engine = engineMode
+        engineButton.text = engineName()
+        when (engineMode) {
+            1 -> Toast.makeText(
                 this,
-                "Akurat: mengenali orang dan benda, lebih lambat. Pertama kali butuh internet untuk mengunduh model.",
+                "Akurat: mengenali orang dan benda. Pertama kali butuh internet untuk mengunduh model.",
                 Toast.LENGTH_LONG
             ).show()
+            2 -> {
+                val hasModel = java.io.File(filesDir, "midas.tflite").exists() ||
+                    (assets.list("")?.contains("midas.tflite") == true)
+                if (hasModel) {
+                    Toast.makeText(
+                        this,
+                        "Kedalaman (MiDaS): blur bertingkat menurut jarak, ketuk layar untuk memilih titik fokus. Berat, bisa lambat.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(this, "Pilih file model MiDaS (.tflite) dari penyimpanan HP", Toast.LENGTH_LONG).show()
+                    modelPicker.launch(arrayOf("*/*"))
+                }
+            }
+            else -> {}
         }
     }
 
@@ -969,7 +1017,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             val boundCamera = if (videoMode && glOn) {
                 glProcessor.cinematic = cinematicOn
                 glProcessor.blurStrength = blurPercent / 100f
-                glProcessor.accurate = accurateOn
+                glProcessor.engine = engineMode
                 glProcessor.onNote = { note ->
                     runOnUiThread { Toast.makeText(this, note, Toast.LENGTH_LONG).show() }
                 }
@@ -1114,16 +1162,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         focusRing.show(x, y, lock)
         lockLabel.visibility = if (lock) View.VISIBLE else View.GONE
         if (videoMode && cinematicOn && glOn) {
-            if (lock) {
+            val pw = previewView.width.toFloat()
+            val ph = previewView.height.toFloat()
+            val contentW = min(pw, ph * 9f / 16f)
+            val contentH = contentW * 16f / 9f
+            val offX = (pw - contentW) / 2f
+            val offY = (ph - contentH) / 2f
+            val u = ((x - offX) / contentW).coerceIn(0f, 1f)
+            val v = ((y - offY) / contentH).coerceIn(0f, 1f)
+            if (engineMode == 2) {
+                // Mesin kedalaman: titik yang disentuh menjadi bidang fokus
+                glProcessor.setFocus(u, v)
+                lockLabel.text = "FOKUS KEDALAMAN DIKUNCI"
+            } else if (lock) {
                 // Tahan layar: objek di titik ini tetap tajam, sisanya diburamkan
-                val pw = previewView.width.toFloat()
-                val ph = previewView.height.toFloat()
-                val contentW = min(pw, ph * 9f / 16f)
-                val contentH = contentW * 16f / 9f
-                val offX = (pw - contentW) / 2f
-                val offY = (ph - contentH) / 2f
-                val u = ((x - offX) / contentW).coerceIn(0f, 1f)
-                val v = ((y - offY) / contentH).coerceIn(0f, 1f)
                 glProcessor.setSubject(u, v)
                 lockLabel.text = "OBJEK DIKUNCI (SINEMA)"
             } else {
