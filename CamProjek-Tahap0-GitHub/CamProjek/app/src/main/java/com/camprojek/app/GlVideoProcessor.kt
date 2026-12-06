@@ -23,6 +23,9 @@ import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.SegmentationMask
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenter
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -95,6 +98,25 @@ void main() {
     m = mix(1.0, m, uStrength);
     float bgw = 1.0 - m;
     gl_FragColor = vec4(texture2D(uImg, vTexCoord).rgb * bgw, bgw);
+}
+"""
+
+/** Blur piringan (bokeh): sampel spiral sudut emas, rata-rata semua kanal termasuk alpha. */
+private const val SPIRAL_FRAGMENT = """
+precision mediump float;
+varying vec2 vTexCoord;
+uniform sampler2D sTex2D;
+uniform vec2 uRadius;
+void main() {
+    vec4 sum = texture2D(sTex2D, vTexCoord);
+    float ang = 0.0;
+    for (int i = 1; i <= 24; i++) {
+        float r = sqrt(float(i) / 24.0);
+        ang += 2.39996323;
+        vec2 o = vec2(cos(ang), sin(ang)) * r * uRadius;
+        sum += texture2D(sTex2D, vTexCoord + o);
+    }
+    gl_FragColor = sum / 25.0;
 }
 """
 
@@ -246,7 +268,7 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         const val MODE_LOG = 2
 
         private const val EGL_RECORDABLE_ANDROID = 0x3142
-        private const val MASK_SIZE = 256
+        private const val MASK_SIZE = 320
     }
 
     @Volatile
@@ -259,6 +281,22 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     /** Tampilkan masker (putih = tajam) untuk pengecekan. */
     @Volatile
     var debugMask: Boolean = false
+
+    /** Tingkat blur 0..1 (seperti bukaan lensa). */
+    @Volatile
+    var blurStrength: Float = 0.6f
+
+    /** false = mesin cepat (orang saja); true = mesin akurat (orang dan benda, lebih lambat). */
+    @Volatile
+    var accurate: Boolean = false
+        set(value) {
+            field = value
+            accurateFailures = 0
+        }
+
+    /** Pesan singkat untuk ditampilkan ke pengguna (dipanggil dari thread GL). */
+    @Volatile
+    var onNote: ((String) -> Unit)? = null
 
     // Objek yang dikunci: koordinat 0..1 pada tampilan preview (v ke bawah). -1 = tidak ada.
     @Volatile
@@ -295,6 +333,9 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     private var progRefine: Prog? = null
     private var progPremult: Prog? = null
     private var progBlur: Prog? = null
+    private var progSpiral: Prog? = null
+    private var locSpiralTex = 0
+    private var locSpiralRadius = 0
     private var locMainTex = 0
     private var locMainBlur = 0
     private var locMainMaskR = 0
@@ -327,6 +368,8 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     private var maskFbo: Fbo? = null
     private var maskTex = 0
     private var segmenter: Segmenter? = null
+    private var subjectSegmenter: SubjectSegmenter? = null
+    @Volatile private var accurateFailures = 0
     private var segBusy = false
     private var segBitmap: Bitmap? = null
     private var pixelBuffer: ByteBuffer? = null
@@ -466,16 +509,29 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         GLES20.glViewport(0, 0, f.w, f.h)
     }
 
+    private fun gaussPass(src: Fbo, dst: Fbo, horizontal: Boolean, scale: Float) {
+        target(dst)
+        bind2d(0, src.tex)
+        if (horizontal) {
+            GLES20.glUniform2f(locBlurDir, scale / src.w, 0f)
+        } else {
+            GLES20.glUniform2f(locBlurDir, 0f, scale / src.h)
+        }
+        progBlur?.let { drawQuad(it, false) }
+    }
+
     /** Menyiapkan masker halus dan peta blur latar untuk frame ini. */
     private fun renderCinematicMaps(previewMatrix: FloatArray) {
         val copy = progCopy ?: return
         val refine = progRefine ?: return
         val premult = progPremult ?: return
         val blur = progBlur ?: return
+        val spiral = progSpiral ?: return
         val c = fboC ?: return
         val r = fboR ?: return
         val p1 = fboP1 ?: return
         val p2 = fboP2 ?: return
+        val strength = blurStrength.coerceIn(0f, 1f)
 
         Matrix.invertM(maskInv, 0, previewMatrix, 0)
 
@@ -499,7 +555,15 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         GLES20.glUniformMatrix4fv(refine.uTexMatrix, 1, false, identity, 0)
         drawQuad(refine, false)
 
-        // 3) Latar tanpa warna orang
+        // 3) Lembutkan peralihan tajam ke blur (makin kuat blur, makin lebar peralihannya)
+        GLES20.glUseProgram(blur.id)
+        GLES20.glUniformMatrix4fv(blur.uTexMatrix, 1, false, identity, 0)
+        GLES20.glUniform1i(locBlurTex, 0)
+        val feather = 0.8f + 2.2f * strength
+        gaussPass(r, p2, true, feather)
+        gaussPass(p2, r, false, feather)
+
+        // 4) Latar tanpa warna orang
         target(p1)
         GLES20.glUseProgram(premult.id)
         bind2d(0, c.tex)
@@ -510,24 +574,23 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         GLES20.glUniformMatrix4fv(premult.uTexMatrix, 1, false, identity, 0)
         drawQuad(premult, false)
 
-        // 4) Blur dua kali (mendatar lalu menegak)
+        // 5) Blur piringan (bokeh), radius mengikuti tingkat blur
+        val radiusPx = 3f + 27f * strength
+        target(p2)
+        GLES20.glUseProgram(spiral.id)
+        GLES20.glUniformMatrix4fv(spiral.uTexMatrix, 1, false, identity, 0)
+        bind2d(0, p1.tex)
+        GLES20.glUniform1i(locSpiralTex, 0)
+        GLES20.glUniform2f(locSpiralRadius, radiusPx / p1.w, radiusPx / p1.h)
+        drawQuad(spiral, false)
+
+        // 6) Haluskan sisa bintik dari sampel spiral
         GLES20.glUseProgram(blur.id)
-        GLES20.glUniformMatrix4fv(blur.uTexMatrix, 1, false, identity, 0)
-        GLES20.glUniform1i(locBlurTex, 0)
-        val scale = 3.0f
-        for (i in 0 until 2) {
-            target(p2)
-            bind2d(0, p1.tex)
-            GLES20.glUniform2f(locBlurDir, scale / p1.w, 0f)
-            drawQuad(blur, false)
+        val smooth = 1.0f + radiusPx / 8f
+        gaussPass(p2, p1, true, smooth)
+        gaussPass(p1, p2, false, smooth)
 
-            target(p1)
-            bind2d(0, p2.tex)
-            GLES20.glUniform2f(locBlurDir, 0f, scale / p1.h)
-            drawQuad(blur, false)
-        }
-
-        // 5) Gambar untuk deteksi: sama dengan tampilan preview, tegak, ukuran kecil
+        // 7) Gambar untuk deteksi: sama dengan tampilan preview, tegak, ukuran kecil
         val usingSubject = subjectActive
         if (usingSubject || !segBusy) {
             val m = maskFbo
@@ -560,7 +623,52 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     // Masker orang (ML Kit)
     // ------------------------------------------------------------------
 
+    private fun submitAccurate(bitmap: Bitmap) {
+        var s = subjectSegmenter
+        if (s == null) {
+            val options = SubjectSegmenterOptions.Builder()
+                .enableForegroundConfidenceMask()
+                .build()
+            s = SubjectSegmentation.getClient(options)
+            subjectSegmenter = s
+        }
+        segBusy = true
+        val w = bitmap.width
+        val h = bitmap.height
+        s.process(InputImage.fromBitmap(bitmap, 0))
+            .addOnSuccessListener(executor) { result ->
+                try {
+                    val fb = result.foregroundConfidenceMask
+                    if (!subjectActive && fb != null) {
+                        fb.rewind()
+                        val n = fb.remaining()
+                        if (n == w * h) {
+                            val values = FloatArray(n)
+                            fb.get(values)
+                            applyMask(values, w, h, 0.01f)
+                            accurateFailures = 0
+                        }
+                    }
+                } catch (t: Throwable) {
+                    accurateFailures++
+                } finally {
+                    segBusy = false
+                }
+            }
+            .addOnFailureListener(executor) {
+                accurateFailures++
+                if (accurateFailures == 3) {
+                    onNote?.invoke("Mesin akurat belum siap (perlu internet sekali untuk mengunduh model), memakai mesin cepat")
+                }
+                segBusy = false
+            }
+    }
+
     private fun submitSegmentation(bitmap: Bitmap) {
+        if (accurate && accurateFailures < 3) {
+            submitAccurate(bitmap)
+            return
+        }
         var seg = segmenter
         if (seg == null) {
             val options = SelfieSegmenterOptions.Builder()
@@ -800,7 +908,7 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
 
             bindOes(0)
             GLES20.glUniform1i(locMainTex, 0)
-            bind2d(1, fboP1?.tex ?: 0)
+            bind2d(1, fboP2?.tex ?: 0)
             GLES20.glUniform1i(locMainBlur, 1)
             bind2d(2, fboR?.tex ?: 0)
             GLES20.glUniform1i(locMainMaskR, 2)
@@ -859,7 +967,8 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             val refine = Prog(VERTEX_SHADER, REFINE_FRAGMENT)
             val premult = Prog(VERTEX_SHADER, PREMULT_FRAGMENT)
             val blur = Prog(VERTEX_SHADER, BLUR_FRAGMENT)
-            if (main.id == 0 || copy.id == 0 || refine.id == 0 || premult.id == 0 || blur.id == 0) {
+            val spiral = Prog(VERTEX_SHADER, SPIRAL_FRAGMENT)
+            if (spiral.id == 0 || main.id == 0 || copy.id == 0 || refine.id == 0 || premult.id == 0 || blur.id == 0) {
                 return false
             }
             progMain = main
@@ -867,6 +976,9 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             progRefine = refine
             progPremult = premult
             progBlur = blur
+            progSpiral = spiral
+            locSpiralTex = spiral.u("sTex2D")
+            locSpiralRadius = spiral.u("uRadius")
             locMainTex = main.u("sTex")
             locMainBlur = main.u("uBlur")
             locMainMaskR = main.u("uMaskR")
@@ -956,6 +1068,8 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             releaseInput(null)
             segmenter?.close()
             segmenter = null
+            subjectSegmenter?.close()
+            subjectSegmenter = null
             for ((output, eglSurface) in outputs.entries.toList()) {
                 EGL14.eglDestroySurface(display, eglSurface)
                 output.close()
