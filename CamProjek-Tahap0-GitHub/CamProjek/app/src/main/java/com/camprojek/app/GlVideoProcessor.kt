@@ -27,6 +27,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.Executor
+import kotlin.math.abs
 
 private const val VERTEX_SHADER = """
 attribute vec4 aPosition;
@@ -39,7 +40,7 @@ void main() {
 }
 """
 
-/** Menyalin tekstur kamera apa adanya (dipakai untuk peta blur dan masker). */
+/** Menyalin tekstur kamera apa adanya. */
 private const val COPY_FRAGMENT = """
 #extension GL_OES_EGL_image_external : require
 precision mediump float;
@@ -50,19 +51,66 @@ void main() {
 }
 """
 
-/** Blur gaussian terpisah (satu arah per putaran). */
+/**
+ * Menghaluskan masker kasar (256x256) mengikuti tepi gambar asli:
+ * rata-rata masker di sekitar, diberi bobot berdasarkan kemiripan warna (joint bilateral).
+ */
+private const val REFINE_FRAGMENT = """
+precision highp float;
+varying vec2 vTexCoord;
+uniform sampler2D uImg;
+uniform sampler2D uMask;
+uniform mat4 uMaskInv;
+uniform vec2 uTexel;
+void main() {
+    vec3 c0 = texture2D(uImg, vTexCoord).rgb;
+    float sumW = 0.0;
+    float sumM = 0.0;
+    for (int j = -3; j <= 3; j++) {
+        for (int i = -3; i <= 3; i++) {
+            vec2 t = vTexCoord + vec2(float(i), float(j)) * uTexel * 2.0;
+            vec3 c = texture2D(uImg, t).rgb;
+            vec2 f = (uMaskInv * vec4(t, 0.0, 1.0)).xy;
+            float m = texture2D(uMask, vec2(f.x, 1.0 - f.y)).r;
+            vec3 d = c - c0;
+            float w = exp(-dot(d, d) * 40.0) * exp(-float(i * i + j * j) * 0.06);
+            sumW += w;
+            sumM += w * m;
+        }
+    }
+    float m = sumM / max(sumW, 0.0001);
+    gl_FragColor = vec4(m, m, m, 1.0);
+}
+"""
+
+/** Menyiapkan latar tanpa warna orang: warna dikali (1 - masker), alpha = (1 - masker). */
+private const val PREMULT_FRAGMENT = """
+precision mediump float;
+varying vec2 vTexCoord;
+uniform sampler2D uImg;
+uniform sampler2D uMaskR;
+uniform float uStrength;
+void main() {
+    float m = smoothstep(0.30, 0.70, texture2D(uMaskR, vTexCoord).r);
+    m = mix(1.0, m, uStrength);
+    float bgw = 1.0 - m;
+    gl_FragColor = vec4(texture2D(uImg, vTexCoord).rgb * bgw, bgw);
+}
+"""
+
+/** Blur gaussian terpisah (satu arah per putaran), semua kanal termasuk alpha. */
 private const val BLUR_FRAGMENT = """
 precision mediump float;
 varying vec2 vTexCoord;
 uniform sampler2D sTex2D;
 uniform vec2 uDir;
 void main() {
-    vec3 sum = texture2D(sTex2D, vTexCoord).rgb * 0.2270270270;
-    sum += (texture2D(sTex2D, vTexCoord + uDir * 1.3846153846).rgb
-          + texture2D(sTex2D, vTexCoord - uDir * 1.3846153846).rgb) * 0.3162162162;
-    sum += (texture2D(sTex2D, vTexCoord + uDir * 3.2307692308).rgb
-          + texture2D(sTex2D, vTexCoord - uDir * 3.2307692308).rgb) * 0.0702702703;
-    gl_FragColor = vec4(sum, 1.0);
+    vec4 sum = texture2D(sTex2D, vTexCoord) * 0.2270270270;
+    sum += (texture2D(sTex2D, vTexCoord + uDir * 1.3846153846)
+          + texture2D(sTex2D, vTexCoord - uDir * 1.3846153846)) * 0.3162162162;
+    sum += (texture2D(sTex2D, vTexCoord + uDir * 3.2307692308)
+          + texture2D(sTex2D, vTexCoord - uDir * 3.2307692308)) * 0.0702702703;
+    gl_FragColor = sum;
 }
 """
 
@@ -72,8 +120,8 @@ precision highp float;
 varying vec2 vTexCoord;
 uniform samplerExternalOES sTex;
 uniform sampler2D uBlur;
-uniform sampler2D uMask;
-uniform mat4 uMaskInv;
+uniform sampler2D uMaskR;
+uniform float uStrength;
 uniform int uMode;
 uniform int uCine;
 
@@ -88,14 +136,15 @@ void main() {
     vec3 c = texture2D(sTex, vTexCoord).rgb;
 
     if (uCine > 0) {
-        vec2 f = (uMaskInv * vec4(vTexCoord, 0.0, 1.0)).xy;
-        float m = texture2D(uMask, vec2(f.x, 1.0 - f.y)).r;
-        m = smoothstep(0.30, 0.70, m);
+        float m = smoothstep(0.30, 0.70, texture2D(uMaskR, vTexCoord).r);
         if (uCine == 2) {
             gl_FragColor = vec4(vec3(m), 1.0);
             return;
         }
-        vec3 bg = texture2D(uBlur, vTexCoord).rgb;
+        m = mix(1.0, m, uStrength);
+        vec4 p = texture2D(uBlur, vTexCoord);
+        float k = smoothstep(0.02, 0.15, p.a);
+        vec3 bg = mix(c, p.rgb / max(p.a, 0.02), k);
         c = mix(bg, c, m);
     }
 
@@ -185,8 +234,9 @@ private fun deleteFbo(f: Fbo?) {
 
 /**
  * Pipeline OpenGL (Tahap 3).
- * Langkah 1: warna iPhone / Log di shader.
- * Langkah 2: mode cinematic, yaitu blur latar belakang memakai masker orang dari ML Kit.
+ * - Warna iPhone / Log di shader.
+ * - Cinematic: blur latar belakang. Sumber masker: orang (ML Kit) atau objek yang dikunci (tahan layar).
+ * - Tepi masker dihaluskan mengikuti tepi gambar, dan latar diburamkan tanpa warna orang (tanpa halo).
  */
 class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListener {
 
@@ -206,9 +256,25 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     @Volatile
     var cinematic: Boolean = false
 
-    /** Tampilkan masker orang (hitam putih) untuk keperluan pengecekan. */
+    /** Tampilkan masker (putih = tajam) untuk pengecekan. */
     @Volatile
     var debugMask: Boolean = false
+
+    // Objek yang dikunci: koordinat 0..1 pada tampilan preview (v ke bawah). -1 = tidak ada.
+    @Volatile
+    private var subjectU = -1f
+    @Volatile
+    private var subjectV = -1f
+
+    fun setSubject(u: Float, v: Float) {
+        subjectU = u
+        subjectV = v
+    }
+
+    fun clearSubject() {
+        subjectU = -1f
+        subjectV = -1f
+    }
 
     private val thread = HandlerThread("CamProjekGL").apply { start() }
     private val handler = Handler(thread.looper)
@@ -226,14 +292,23 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
 
     private var progMain: Prog? = null
     private var progCopy: Prog? = null
+    private var progRefine: Prog? = null
+    private var progPremult: Prog? = null
     private var progBlur: Prog? = null
     private var locMainTex = 0
     private var locMainBlur = 0
-    private var locMainMask = 0
-    private var locMainMaskInv = 0
+    private var locMainMaskR = 0
+    private var locMainStrength = 0
     private var locMainMode = 0
     private var locMainCine = 0
     private var locCopyTex = 0
+    private var locRefineImg = 0
+    private var locRefineMask = 0
+    private var locRefineInv = 0
+    private var locRefineTexel = 0
+    private var locPremultImg = 0
+    private var locPremultMask = 0
+    private var locPremultStrength = 0
     private var locBlurTex = 0
     private var locBlurDir = 0
 
@@ -245,8 +320,10 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         floatBuffer(floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f))
 
     // ---- cinematic ----
-    private var smallA: Fbo? = null
-    private var smallB: Fbo? = null
+    private var fboC: Fbo? = null   // frame kecil dari kamera
+    private var fboR: Fbo? = null   // masker yang sudah dihaluskan
+    private var fboP1: Fbo? = null  // latar (premult) + hasil blur
+    private var fboP2: Fbo? = null
     private var maskFbo: Fbo? = null
     private var maskTex = 0
     private var segmenter: Segmenter? = null
@@ -254,8 +331,26 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
     private var segBitmap: Bitmap? = null
     private var pixelBuffer: ByteBuffer? = null
     private var maskSmooth = FloatArray(0)
+    private var cineStrength = 1f
     private val identity = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val maskInv = FloatArray(16)
+
+    // ---- objek yang dikunci ----
+    private var subjectActive = false
+    private var subjectInit = false
+    private var initU = -1f
+    private var initV = -1f
+    private var trackU = 0f
+    private var trackV = 0f
+    private var refColor = 0
+    private var pix = IntArray(0)
+    private var visited = ByteArray(0)
+    private var queue = IntArray(0)
+    private var growSumX = 0L
+    private var growSumY = 0L
+    private var lastSubject: FloatArray? = null
+    private val dx = intArrayOf(1, -1, 0, 0)
+    private val dy = intArrayOf(0, 0, 1, -1)
 
     // ---- input / output ----
     private var inputTexture: SurfaceTexture? = null
@@ -286,12 +381,16 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             makeCurrent(pbuffer)
 
             val size = request.resolution
-            deleteFbo(smallA)
-            deleteFbo(smallB)
-            val sw = maxOf(64, size.width / 4)
-            val sh = maxOf(64, size.height / 4)
-            smallA = createFbo(sw, sh)
-            smallB = createFbo(sw, sh)
+            deleteFbo(fboC)
+            deleteFbo(fboR)
+            deleteFbo(fboP1)
+            deleteFbo(fboP2)
+            val rw = maxOf(64, size.width / 3)
+            val rh = maxOf(64, size.height / 3)
+            fboC = createFbo(rw, rh)
+            fboR = createFbo(rw, rh)
+            fboP1 = createFbo(rw, rh)
+            fboP2 = createFbo(rw, rh)
 
             val st = SurfaceTexture(oesTexture)
             st.setDefaultBufferSize(size.width, size.height)
@@ -362,67 +461,104 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
     }
 
-    /** Menghasilkan peta blur (versi kecil yang di-blur) dan masker orang untuk frame ini. */
+    private fun target(f: Fbo) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, f.fbo)
+        GLES20.glViewport(0, 0, f.w, f.h)
+    }
+
+    /** Menyiapkan masker halus dan peta blur latar untuk frame ini. */
     private fun renderCinematicMaps(previewMatrix: FloatArray) {
         val copy = progCopy ?: return
+        val refine = progRefine ?: return
+        val premult = progPremult ?: return
         val blur = progBlur ?: return
-        val a = smallA ?: return
-        val b = smallB ?: return
+        val c = fboC ?: return
+        val r = fboR ?: return
+        val p1 = fboP1 ?: return
+        val p2 = fboP2 ?: return
+
+        Matrix.invertM(maskInv, 0, previewMatrix, 0)
 
         // 1) Frame kecil dari kamera (ruang tekstur mentah)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, a.fbo)
-        GLES20.glViewport(0, 0, a.w, a.h)
+        target(c)
         GLES20.glUseProgram(copy.id)
         bindOes(0)
         GLES20.glUniform1i(locCopyTex, 0)
         GLES20.glUniformMatrix4fv(copy.uTexMatrix, 1, false, identity, 0)
         drawQuad(copy, false)
 
-        // 2) Blur dua kali (mendatar lalu menegak)
+        // 2) Haluskan masker mengikuti tepi gambar
+        target(r)
+        GLES20.glUseProgram(refine.id)
+        bind2d(0, c.tex)
+        GLES20.glUniform1i(locRefineImg, 0)
+        bind2d(1, maskTex)
+        GLES20.glUniform1i(locRefineMask, 1)
+        GLES20.glUniformMatrix4fv(locRefineInv, 1, false, maskInv, 0)
+        GLES20.glUniform2f(locRefineTexel, 1f / r.w, 1f / r.h)
+        GLES20.glUniformMatrix4fv(refine.uTexMatrix, 1, false, identity, 0)
+        drawQuad(refine, false)
+
+        // 3) Latar tanpa warna orang
+        target(p1)
+        GLES20.glUseProgram(premult.id)
+        bind2d(0, c.tex)
+        GLES20.glUniform1i(locPremultImg, 0)
+        bind2d(1, r.tex)
+        GLES20.glUniform1i(locPremultMask, 1)
+        GLES20.glUniform1f(locPremultStrength, cineStrength)
+        GLES20.glUniformMatrix4fv(premult.uTexMatrix, 1, false, identity, 0)
+        drawQuad(premult, false)
+
+        // 4) Blur dua kali (mendatar lalu menegak)
         GLES20.glUseProgram(blur.id)
         GLES20.glUniformMatrix4fv(blur.uTexMatrix, 1, false, identity, 0)
         GLES20.glUniform1i(locBlurTex, 0)
-        val scale = 2.0f
+        val scale = 3.0f
         for (i in 0 until 2) {
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, b.fbo)
-            GLES20.glViewport(0, 0, b.w, b.h)
-            bind2d(0, a.tex)
-            GLES20.glUniform2f(locBlurDir, scale / a.w, 0f)
+            target(p2)
+            bind2d(0, p1.tex)
+            GLES20.glUniform2f(locBlurDir, scale / p1.w, 0f)
             drawQuad(blur, false)
 
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, a.fbo)
-            GLES20.glViewport(0, 0, a.w, a.h)
-            bind2d(0, b.tex)
-            GLES20.glUniform2f(locBlurDir, 0f, scale / a.h)
+            target(p1)
+            bind2d(0, p2.tex)
+            GLES20.glUniform2f(locBlurDir, 0f, scale / p1.h)
             drawQuad(blur, false)
         }
 
-        // 3) Gambar untuk deteksi orang: sama dengan tampilan preview, tegak, ukuran kecil
-        if (!segBusy) {
+        // 5) Gambar untuk deteksi: sama dengan tampilan preview, tegak, ukuran kecil
+        val usingSubject = subjectActive
+        if (usingSubject || !segBusy) {
             val m = maskFbo
             val bmp = segBitmap
             val px = pixelBuffer
             if (m != null && bmp != null && px != null) {
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, m.fbo)
-                GLES20.glViewport(0, 0, m.w, m.h)
+                target(m)
                 GLES20.glUseProgram(copy.id)
                 bindOes(0)
                 GLES20.glUniform1i(locCopyTex, 0)
                 GLES20.glUniformMatrix4fv(copy.uTexMatrix, 1, false, previewMatrix, 0)
                 drawQuad(copy, true)
                 px.rewind()
-                GLES20.glReadPixels(
-                    0, 0, m.w, m.h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px
-                )
+                GLES20.glReadPixels(0, 0, m.w, m.h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px)
                 px.rewind()
                 bmp.copyPixelsFromBuffer(px)
-                submitSegmentation(bmp)
+                if (usingSubject) {
+                    val values = computeSubjectMask(bmp)
+                    if (values != null) applyMask(values, bmp.width, bmp.height, 0.002f)
+                } else {
+                    submitSegmentation(bmp)
+                }
             }
         }
 
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        Matrix.invertM(maskInv, 0, previewMatrix, 0)
     }
+
+    // ------------------------------------------------------------------
+    // Masker orang (ML Kit)
+    // ------------------------------------------------------------------
 
     private fun submitSegmentation(bitmap: Bitmap) {
         var seg = segmenter
@@ -442,34 +578,183 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
 
     private fun handleMask(mask: SegmentationMask) {
         try {
+            if (subjectActive) return
             val w = mask.width
             val h = mask.height
             val n = w * h
             val buf = mask.buffer
             buf.rewind()
-            if (maskSmooth.size != n) maskSmooth = FloatArray(n) { 1f }
-            val out = ByteBuffer.allocateDirect(n)
-            for (i in 0 until n) {
-                val v = buf.getFloat()
-                val s = maskSmooth[i] * 0.4f + v * 0.6f
-                maskSmooth[i] = s
-                out.put((s.coerceIn(0f, 1f) * 255f).toInt().toByte())
-            }
-            out.rewind()
-            makeCurrent(pbuffer)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
-            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
-                GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, out
-            )
+            val values = FloatArray(n) { buf.getFloat() }
+            applyMask(values, w, h, 0.015f)
         } catch (t: Throwable) {
             // lewati masker ini
         } finally {
             segBusy = false
         }
     }
+
+    /**
+     * Menghaluskan masker terhadap waktu, mengunggahnya ke GPU, dan mengatur kekuatan blur:
+     * bila tidak ada subjek sama sekali (luas di bawah [minCover]) blur dipudarkan, bukan menutup seluruh layar.
+     */
+    private fun applyMask(values: FloatArray, w: Int, h: Int, minCover: Float) {
+        val n = w * h
+        if (maskSmooth.size != n) maskSmooth = values.copyOf()
+        val out = ByteBuffer.allocateDirect(n)
+        var cover = 0
+        for (i in 0 until n) {
+            val s = maskSmooth[i] * 0.3f + values[i] * 0.7f
+            maskSmooth[i] = s
+            if (s > 0.5f) cover++
+            out.put((s.coerceIn(0f, 1f) * 255f).toInt().toByte())
+        }
+        out.rewind()
+        makeCurrent(pbuffer)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
+            GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, out
+        )
+        val target = if (cover.toFloat() / n > minCover) 1f else 0f
+        cineStrength += (target - cineStrength) * 0.3f
+    }
+
+    // ------------------------------------------------------------------
+    // Masker objek yang dikunci (tumbuh dari titik sentuh berdasarkan warna)
+    // ------------------------------------------------------------------
+
+    private fun l1(a: Int, b: Int): Int =
+        abs(((a shr 16) and 255) - ((b shr 16) and 255)) +
+            abs(((a shr 8) and 255) - ((b shr 8) and 255)) +
+            abs((a and 255) - (b and 255))
+
+    private fun grow(sx: Int, sy: Int, w: Int, h: Int, threshold: Int): Int {
+        java.util.Arrays.fill(visited, 0.toByte())
+        var head = 0
+        var tail = 0
+        queue[tail++] = sy * w + sx
+        visited[sy * w + sx] = 1
+        var area = 0
+        growSumX = 0L
+        growSumY = 0L
+        val maxR = 0.30f * w
+        val maxR2 = maxR * maxR
+        while (head < tail) {
+            val p = queue[head++]
+            val x = p % w
+            val y = p / w
+            area++
+            growSumX += x
+            growSumY += y
+            val cp = pix[p]
+            for (k in 0 until 4) {
+                val nx = x + dx[k]
+                val ny = y + dy[k]
+                if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue
+                val q = ny * w + nx
+                if (visited[q].toInt() != 0) continue
+                val ddx = nx - sx
+                val ddy = ny - sy
+                if ((ddx * ddx + ddy * ddy).toFloat() > maxR2) continue
+                val cq = pix[q]
+                if (l1(cq, refColor) > threshold) continue
+                if (l1(cq, cp) > 30) continue
+                visited[q] = 1
+                queue[tail++] = q
+            }
+        }
+        return area
+    }
+
+    private fun computeSubjectMask(bmp: Bitmap): FloatArray? {
+        val w = bmp.width
+        val h = bmp.height
+        val n = w * h
+        if (pix.size != n) {
+            pix = IntArray(n)
+            visited = ByteArray(n)
+            queue = IntArray(n)
+        }
+        bmp.getPixels(pix, 0, w, 0, 0, w, h)
+
+        val su = subjectU
+        val sv = subjectV
+        if (su < 0f) return null
+        if (!subjectInit || su != initU || sv != initV) {
+            initU = su
+            initV = sv
+            trackU = su
+            trackV = sv
+            val cx = (su * w).toInt().coerceIn(3, w - 4)
+            val cy = (sv * h).toInt().coerceIn(3, h - 4)
+            var r = 0
+            var g = 0
+            var b = 0
+            for (j in -3..3) {
+                for (i in -3..3) {
+                    val p = pix[(cy + j) * w + (cx + i)]
+                    r += (p shr 16) and 255
+                    g += (p shr 8) and 255
+                    b += p and 255
+                }
+            }
+            refColor = (0xFF shl 24) or ((r / 49) shl 16) or ((g / 49) shl 8) or (b / 49)
+            subjectInit = true
+            lastSubject = null
+        }
+
+        val maxArea = (n * 0.40f).toInt()
+        var seedX = (trackU * w).toInt().coerceIn(0, w - 1)
+        var seedY = (trackV * h).toInt().coerceIn(0, h - 1)
+        var area = 0
+        for (th in intArrayOf(96, 70, 50, 34)) {
+            area = grow(seedX, seedY, w, h, th)
+            if (area <= maxArea) break
+        }
+        if (area < 40) {
+            // kehilangan jejak: mulai lagi dari titik sentuh awal
+            seedX = (initU * w).toInt().coerceIn(0, w - 1)
+            seedY = (initV * h).toInt().coerceIn(0, h - 1)
+            area = grow(seedX, seedY, w, h, 70)
+        }
+        if (area < 40) return lastSubject
+
+        // ikuti pergerakan objek
+        trackU = trackU * 0.6f + (growSumX.toFloat() / area / w) * 0.4f
+        trackV = trackV * 0.6f + (growSumY.toFloat() / area / h) * 0.4f
+
+        var values = FloatArray(n) { if (visited[it].toInt() != 0) 1f else 0f }
+        values = boxBlur(values, w, h, 3)
+        lastSubject = values
+        return values
+    }
+
+    private fun boxBlur(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray {
+        val tmp = FloatArray(src.size)
+        val dst = FloatArray(src.size)
+        val size = (2 * radius + 1).toFloat()
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var acc = 0f
+                for (k in -radius..radius) acc += src[y * w + (x + k).coerceIn(0, w - 1)]
+                tmp[y * w + x] = acc / size
+            }
+        }
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                var acc = 0f
+                for (k in -radius..radius) acc += tmp[(y + k).coerceIn(0, h - 1) * w + x]
+                dst[y * w + x] = acc / size
+            }
+        }
+        return dst
+    }
+
+    // ------------------------------------------------------------------
+    // Frame
+    // ------------------------------------------------------------------
 
     private fun drawFrame() {
         val st = inputTexture ?: return
@@ -490,7 +775,16 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             if ((entry.key.targets and CameraEffect.PREVIEW) != 0) previewMatrix = m
         }
 
-        val useCine = cinematic && previewMatrix != null && smallA != null
+        val active = subjectU >= 0f
+        if (active != subjectActive) {
+            subjectActive = active
+            subjectInit = false
+            maskSmooth = FloatArray(0)
+            lastSubject = null
+            segBusy = false
+        }
+
+        val useCine = cinematic && previewMatrix != null && fboR != null
         if (useCine) renderCinematicMaps(previewMatrix!!)
         val cineMode = if (!useCine) 0 else if (debugMask) 2 else 1
 
@@ -506,11 +800,11 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
 
             bindOes(0)
             GLES20.glUniform1i(locMainTex, 0)
-            bind2d(1, smallA?.tex ?: 0)
+            bind2d(1, fboP1?.tex ?: 0)
             GLES20.glUniform1i(locMainBlur, 1)
-            bind2d(2, maskTex)
-            GLES20.glUniform1i(locMainMask, 2)
-            GLES20.glUniformMatrix4fv(locMainMaskInv, 1, false, maskInv, 0)
+            bind2d(2, fboR?.tex ?: 0)
+            GLES20.glUniform1i(locMainMaskR, 2)
+            GLES20.glUniform1f(locMainStrength, cineStrength)
             GLES20.glUniform1i(locMainMode, mode)
             GLES20.glUniform1i(locMainCine, cineMode)
             GLES20.glUniformMatrix4fv(main.uTexMatrix, 1, false, matrices[index], 0)
@@ -562,18 +856,31 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
 
             val main = Prog(VERTEX_SHADER, MAIN_FRAGMENT)
             val copy = Prog(VERTEX_SHADER, COPY_FRAGMENT)
+            val refine = Prog(VERTEX_SHADER, REFINE_FRAGMENT)
+            val premult = Prog(VERTEX_SHADER, PREMULT_FRAGMENT)
             val blur = Prog(VERTEX_SHADER, BLUR_FRAGMENT)
-            if (main.id == 0 || copy.id == 0 || blur.id == 0) return false
+            if (main.id == 0 || copy.id == 0 || refine.id == 0 || premult.id == 0 || blur.id == 0) {
+                return false
+            }
             progMain = main
             progCopy = copy
+            progRefine = refine
+            progPremult = premult
             progBlur = blur
             locMainTex = main.u("sTex")
             locMainBlur = main.u("uBlur")
-            locMainMask = main.u("uMask")
-            locMainMaskInv = main.u("uMaskInv")
+            locMainMaskR = main.u("uMaskR")
+            locMainStrength = main.u("uStrength")
             locMainMode = main.u("uMode")
             locMainCine = main.u("uCine")
             locCopyTex = copy.u("sTex")
+            locRefineImg = refine.u("uImg")
+            locRefineMask = refine.u("uMask")
+            locRefineInv = refine.u("uMaskInv")
+            locRefineTexel = refine.u("uTexel")
+            locPremultImg = premult.u("uImg")
+            locPremultMask = premult.u("uMaskR")
+            locPremultStrength = premult.u("uStrength")
             locBlurTex = blur.u("sTex2D")
             locBlurDir = blur.u("uDir")
 
@@ -586,7 +893,7 @@ class GlVideoProcessor : SurfaceProcessor, SurfaceTexture.OnFrameAvailableListen
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-            // Masker awal: semua dianggap orang (tidak ada blur sampai masker pertama datang)
+            // Masker awal: semua dianggap subjek (tidak ada blur sampai masker pertama datang)
             val mt = IntArray(1)
             GLES20.glGenTextures(1, mt, 0)
             maskTex = mt[0]
