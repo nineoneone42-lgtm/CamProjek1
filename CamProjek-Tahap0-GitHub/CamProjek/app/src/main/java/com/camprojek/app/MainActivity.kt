@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var fpsButton: TextView
     private lateinit var topBar2: LinearLayout
     private lateinit var glButton: TextView
+    private lateinit var cineButton: TextView
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
     private lateinit var sideButton: TextView
@@ -147,6 +148,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var gradeOn = true
     private var logOn = false
     private var glOn = false
+    private var cinematicOn = false
     private val glProcessor: GlVideoProcessor by lazy { GlVideoProcessor() }
     private var oisSupported = false
     private var videoMode = false
@@ -310,6 +312,16 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         stabButton = topButton { toggleStabilization() }
         fpsButton = topButton { cycleFps() }
         glButton = topButton { toggleGl() }
+        cineButton = topButton { toggleCinematic() }
+        cineButton.setOnLongClickListener {
+            glProcessor.debugMask = !glProcessor.debugMask
+            Toast.makeText(
+                this,
+                if (glProcessor.debugMask) "Mode lihat masker: nyala (putih = orang)" else "Mode lihat masker: mati",
+                Toast.LENGTH_SHORT
+            ).show()
+            true
+        }
         val topButtons = listOf(flashButton, timerButton, gridButton, gradeButton)
         for (button in topButtons) {
             topBar.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
@@ -322,7 +334,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
         }
-        for (button in listOf(qualityButton, fpsButton, stabButton, glButton)) {
+        for (button in listOf(qualityButton, fpsButton, stabButton, glButton, cineButton)) {
+            button.textSize = 11f
             topBar2.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
         }
         root.addView(topBar2, LinearLayout.LayoutParams(MATCH, dp(40)))
@@ -515,6 +528,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         stabButton.text = "Stabil: ${if (stabilizationOn) "Nyala" else "Mati"}"
         fpsButton.text = "FPS: $fpsChosen"
         glButton.text = "GL: ${if (glOn) "Nyala" else "Mati"}"
+        cineButton.text = "Sinema: ${if (cinematicOn) "Nyala" else "Mati"}"
     }
 
     private fun updateSideButton() {
@@ -601,6 +615,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun toggleGl() {
         if (recording != null) return
         glOn = !glOn
+        if (!glOn) cinematicOn = false
+        updateLabels()
+        bindUseCases()
+    }
+
+    private fun toggleCinematic() {
+        if (recording != null) return
+        cinematicOn = !cinematicOn
+        if (cinematicOn) glOn = true
         updateLabels()
         bindUseCases()
     }
@@ -633,6 +656,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             else -> lines.add("Warna $gradeName: tidak diterapkan HP")
         }
         lines.add("OIS (optik): ${if (oisSupported) "ada" else "tidak ada"}")
+        if (cinematicOn) lines.add("Sinema: blur latar aktif (tahan tombol Sinema untuk lihat masker)")
         if (fpsActual > 0) lines.add("FPS aktual: sekitar $fpsActual")
         lines.add("FPS yang dilaporkan HP: $fpsInfo")
         statusLabel.text = lines.joinToString("\n")
@@ -742,6 +766,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 qualityChosen = if (qualityOptions.contains(Quality.FHD)) Quality.FHD else qualityOptions.last()
             }
 
+            if (cinematicOn) {
+                // Cinematic: 1080p (atau 720p) dan 30 fps agar HP kuat memprosesnya
+                if (qualityChosen == Quality.UHD) {
+                    qualityChosen = if (qualityOptions.contains(Quality.FHD)) Quality.FHD else qualityOptions.first()
+                }
+                fpsChosen = 30
+            }
             var can60 = false
             eisSupported = null
             oisSupported = false
@@ -855,6 +886,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         try {
             cameraProvider.unbindAll()
             val boundCamera = if (videoMode && glOn) {
+                glProcessor.cinematic = cinematicOn
                 glProcessor.mode = when {
                     !gradeOn -> GlVideoProcessor.MODE_OFF
                     logOn -> GlVideoProcessor.MODE_LOG
@@ -895,6 +927,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         } catch (e: Exception) {
             Toast.makeText(this, "Gagal membuka kamera: ${e.message}", Toast.LENGTH_LONG).show()
             if (videoMode && glOn) {
+                cinematicOn = false
                 // Mode GL gagal dibuka: kembali ke jalur biasa
                 glOn = false
                 Toast.makeText(this, "Mode GL tidak bisa dibuka di HP ini, kembali ke mode biasa", Toast.LENGTH_LONG).show()
