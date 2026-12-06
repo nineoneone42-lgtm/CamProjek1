@@ -53,6 +53,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCase
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
@@ -106,6 +107,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var stabButton: TextView
     private lateinit var fpsButton: TextView
     private lateinit var topBar2: LinearLayout
+    private lateinit var glButton: TextView
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
     private lateinit var sideButton: TextView
@@ -144,6 +146,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var gridOn = false
     private var gradeOn = true
     private var logOn = false
+    private var glOn = false
+    private val glProcessor: GlVideoProcessor by lazy { GlVideoProcessor() }
     private var oisSupported = false
     private var videoMode = false
     private var torchOn = false
@@ -165,7 +169,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     @Volatile private var fpsActual = 0
     private var camStateLive: LiveData<CameraState>? = null
     private val camStateObserver = Observer<CameraState> { state ->
-        if (state.error != null && videoMode && fpsChosen == 60) {
+        if (state.error != null && videoMode && glOn) {
+            glOn = false
+            Toast.makeText(this, "Mode GL gagal dijalankan, kembali ke mode biasa", Toast.LENGTH_LONG).show()
+            updateLabels()
+            bindUseCases()
+        } else if (state.error != null && videoMode && fpsChosen == 60) {
             fpsChosen = 30
             Toast.makeText(this, "60 fps ditolak kamera, kembali ke 30 fps", Toast.LENGTH_LONG).show()
             updateLabels()
@@ -263,6 +272,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         recording?.stop()
         cameraExecutor.shutdown()
         processExecutor.shutdown()
+        if (glOn) glProcessor.release()
     }
 
     // ------------------------------------------------------------------
@@ -299,6 +309,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         qualityButton = topButton { cycleQuality() }
         stabButton = topButton { toggleStabilization() }
         fpsButton = topButton { cycleFps() }
+        glButton = topButton { toggleGl() }
         val topButtons = listOf(flashButton, timerButton, gridButton, gradeButton)
         for (button in topButtons) {
             topBar.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
@@ -311,7 +322,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
         }
-        for (button in listOf(qualityButton, fpsButton, stabButton)) {
+        for (button in listOf(qualityButton, fpsButton, stabButton, glButton)) {
             topBar2.addView(button, LinearLayout.LayoutParams(0, MATCH, 1f))
         }
         root.addView(topBar2, LinearLayout.LayoutParams(MATCH, dp(40)))
@@ -503,6 +514,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         qualityButton.text = "Video: ${qualityName(qualityChosen)}"
         stabButton.text = "Stabil: ${if (stabilizationOn) "Nyala" else "Mati"}"
         fpsButton.text = "FPS: $fpsChosen"
+        glButton.text = "GL: ${if (glOn) "Nyala" else "Mati"}"
     }
 
     private fun updateSideButton() {
@@ -586,6 +598,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         bindUseCases()
     }
 
+    private fun toggleGl() {
+        if (recording != null) return
+        glOn = !glOn
+        updateLabels()
+        bindUseCases()
+    }
+
     private fun cycleFps() {
         if (recording != null) return
         val index = fpsOptions.indexOf(fpsChosen)
@@ -607,6 +626,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         val gradeName = if (logOn) "Log" else "iPhone"
         when {
             !gradeOn -> lines.add("Warna: asli")
+            glOn -> lines.add("Warna $gradeName (GL): aktif")
             toneSupported != true -> lines.add("Warna $gradeName: tidak didukung HP (video warna asli)")
             toneState == -1 -> {}
             toneState == CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE -> lines.add("Warna $gradeName: aktif")
@@ -619,18 +639,27 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         statusLabel.visibility = View.VISIBLE
     }
 
-    /** Kurva Log datar untuk ISP kamera: bayangan terangkat, highlight dikompres, siap di-grading. */
+    /**
+     * Kurva "flat" untuk ISP kamera, dikerjakan di ruang gamma sRGB (sama seperti mode iPhone)
+     * supaya warna tidak bergeser: kontras diturunkan, hitam sedikit diangkat, highlight dilunakkan.
+     */
     private fun buildLogCurve(n: Int): TonemapCurve {
         val pts = FloatArray(n * 2)
-        val k = 10.0
-        val black = 0.06f
-        val white = 0.97f
+        val black = 0.07f
+        val range = 0.86f
+        val knee = 0.8f
         for (i in 0 until n) {
             val t = i / (n - 1).toFloat()
-            val x = t * t * t
-            val l = (Math.log(1.0 + k * x) / Math.log(1.0 + k)).toFloat()
+            val x = t * t
+            val enc = if (x <= 0.0031308f) {
+                12.92f * x
+            } else {
+                1.055f * Math.pow(x.toDouble(), 1.0 / 2.4).toFloat() - 0.055f
+            }
+            val srgb = enc.coerceIn(0f, 1f)
+            val soft = if (srgb < knee) srgb else knee + (srgb - knee) * 0.6f
             pts[i * 2] = x
-            pts[i * 2 + 1] = (black + (white - black) * l).coerceIn(0f, 1f)
+            pts[i * 2 + 1] = (black + range * soft).coerceIn(0f, 1f)
         }
         return TonemapCurve(pts, pts, pts)
     }
@@ -799,7 +828,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
                 )
             }
-            if (gradeOn && toneSupported == true) {
+            if (gradeOn && toneSupported == true && !glOn) {
                 val points = min(toneMaxPoints, 64)
                 ext.setCaptureRequestOption(
                     CaptureRequest.TONEMAP_MODE,
@@ -825,7 +854,25 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         try {
             cameraProvider.unbindAll()
-            val boundCamera = cameraProvider.bindToLifecycle(this, selector, *useCases.toTypedArray())
+            val boundCamera = if (videoMode && glOn) {
+                glProcessor.mode = when {
+                    !gradeOn -> GlVideoProcessor.MODE_OFF
+                    logOn -> GlVideoProcessor.MODE_LOG
+                    else -> GlVideoProcessor.MODE_IPHONE
+                }
+                val groupBuilder = UseCaseGroup.Builder()
+                for (useCase in useCases) groupBuilder.addUseCase(useCase)
+                groupBuilder.addEffect(
+                    GlVideoEffect(glProcessor) { error ->
+                        runOnUiThread {
+                            Toast.makeText(this, "Pemrosesan GL bermasalah: ${error.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                )
+                cameraProvider.bindToLifecycle(this, selector, groupBuilder.build())
+            } else {
+                cameraProvider.bindToLifecycle(this, selector, *useCases.toTypedArray())
+            }
             camera = boundCamera
             imageCapture = newImageCapture
             videoCapture = newVideoCapture
@@ -847,6 +894,14 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             if (videoMode) updateEisLabel() else updateStatus()
         } catch (e: Exception) {
             Toast.makeText(this, "Gagal membuka kamera: ${e.message}", Toast.LENGTH_LONG).show()
+            if (videoMode && glOn) {
+                // Mode GL gagal dibuka: kembali ke jalur biasa
+                glOn = false
+                Toast.makeText(this, "Mode GL tidak bisa dibuka di HP ini, kembali ke mode biasa", Toast.LENGTH_LONG).show()
+                updateLabels()
+                bindUseCases()
+                return
+            }
             if (videoMode && fpsChosen == 60) {
                 // 60 fps tidak didukung kombinasi ini: kembali ke 30 fps
                 fpsChosen = 30
