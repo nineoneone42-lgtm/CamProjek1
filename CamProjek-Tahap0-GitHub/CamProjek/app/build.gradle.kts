@@ -11,8 +11,8 @@ android {
         applicationId = "com.camprojek.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3"
+        versionCode = 4
+        versionName = "0.4"
     }
 
     signingConfigs {
@@ -47,4 +47,5 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraxVersion")
     implementation("androidx.camera:camera-video:$cameraxVersion")
     implementation("androidx.activity:activity-ktx:1.8.2")
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
 }
