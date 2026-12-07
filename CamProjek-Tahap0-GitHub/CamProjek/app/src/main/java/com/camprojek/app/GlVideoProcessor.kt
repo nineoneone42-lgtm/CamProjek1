@@ -130,6 +130,43 @@ void main() {
 }
 """
 
+/**
+ * Bokeh variabel (circle of confusion): tiap piksel punya radius blur sendiri dari peta fokus.
+ * Sampel dari area tajam tidak ikut menyebar ke latar (oklusi benar), sehingga tepi subjek bersih.
+ */
+private const val VAR_BOKEH_FRAGMENT = """
+precision highp float;
+varying vec2 vTexCoord;
+uniform sampler2D uImg;
+uniform sampler2D uSharp;
+uniform vec2 uTexel;
+uniform float uMaxR;
+
+float cocAt(vec2 t) {
+    return 1.0 - smoothstep(0.02, 0.98, texture2D(uSharp, t).r);
+}
+
+void main() {
+    float r0 = cocAt(vTexCoord) * uMaxR;
+    vec3 acc = texture2D(uImg, vTexCoord).rgb;
+    float wsum = 1.0;
+    float ang = 0.0;
+    for (int i = 1; i <= 40; i++) {
+        float rr = sqrt(float(i) / 40.0);
+        ang += 2.39996323;
+        float dist = rr * uMaxR;
+        vec2 t = vTexCoord + vec2(cos(ang), sin(ang)) * dist * uTexel;
+        float rs = cocAt(t) * uMaxR;
+        float inMine = 1.0 - smoothstep(r0 - 1.0, r0 + 1.0, dist);
+        float reach = max(smoothstep(dist - 1.0, dist + 1.0, rs), 0.03);
+        float w = inMine * reach;
+        acc += texture2D(uImg, t).rgb * w;
+        wsum += w;
+    }
+    gl_FragColor = vec4(acc / wsum, 1.0);
+}
+"""
+
 /** Blur gaussian terpisah (satu arah per putaran), semua kanal termasuk alpha. */
 private const val BLUR_FRAGMENT = """
 precision mediump float;
@@ -158,6 +195,23 @@ uniform float uLo;
 uniform float uHi;
 uniform int uMode;
 uniform int uCine;
+uniform float uVar;
+uniform sampler2D uLut;
+uniform vec3 uLutInfo;
+
+vec3 applyLut(vec3 cc) {
+    float n = uLutInfo.y;
+    float bz = cc.b * (n - 1.0);
+    float z0 = floor(bz);
+    float z1 = min(z0 + 1.0, n - 1.0);
+    float t = bz - z0;
+    float rx = cc.r * (n - 1.0) + 0.5;
+    float gy = (cc.g * (n - 1.0) + 0.5) / n;
+    float inv = 1.0 / (n * n);
+    vec3 a = texture2D(uLut, vec2((z0 * n + rx) * inv, gy)).rgb;
+    vec3 b = texture2D(uLut, vec2((z1 * n + rx) * inv, gy)).rgb;
+    return mix(a, b, t);
+}
 
 float tone(float x) {
     float inv = 1.0 - x;
@@ -176,10 +230,15 @@ void main() {
             return;
         }
         m = mix(1.0, m, uStrength);
-        vec4 p = texture2D(uBlur, vTexCoord);
-        float k = smoothstep(0.02, 0.15, p.a);
-        vec3 bg = mix(c, p.rgb / max(p.a, 0.02), k);
-        c = mix(bg, c, m);
+        if (uVar > 0.5) {
+            vec3 bgv = texture2D(uBlur, vTexCoord).rgb;
+            c = mix(c, bgv, clamp((1.0 - m) * 3.0, 0.0, 1.0));
+        } else {
+            vec4 p = texture2D(uBlur, vTexCoord);
+            float k = smoothstep(0.02, 0.15, p.a);
+            vec3 bg = mix(c, p.rgb / max(p.a, 0.02), k);
+            c = mix(bg, c, m);
+        }
     }
 
     if (uMode == 1) {
@@ -193,6 +252,9 @@ void main() {
         float soft = y < 0.8 ? y : 0.8 + (y - 0.8) * 0.6;
         float outY = 0.07 + 0.86 * soft;
         c = vec3(outY) + (c - vec3(y)) * 0.80;
+        if (uLutInfo.x > 0.5) {
+            c = mix(c, applyLut(clamp(c, 0.0, 1.0)), uLutInfo.z);
+        }
     }
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }
@@ -294,6 +356,45 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
     @Volatile
     var debugMask: Boolean = false
 
+    /** LUT 3D (.cube) dipakai setelah kurva Log bila true dan LUT sudah dimuat. */
+    @Volatile
+    var lutEnabled: Boolean = false
+
+    @Volatile
+    var lutIntensity: Float = 1f
+
+    /** Unggah LUT: [rgb] berisi N*N*N*3 byte dengan urutan: tekstur lebar N*N, tinggi N. */
+    fun setLut(rgb: ByteArray?, size: Int) {
+        handler.post {
+            if (!ensureGl()) return@post
+            makeCurrent(pbuffer)
+            if (rgb == null || size < 2) {
+                lutSize = 0
+                return@post
+            }
+            if (lutTex == 0) {
+                val t = IntArray(1)
+                GLES20.glGenTextures(1, t, 0)
+                lutTex = t[0]
+            }
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, lutTex)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            val buf = ByteBuffer.allocateDirect(rgb.size)
+            buf.put(rgb)
+            buf.rewind()
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGB, size * size, size, 0,
+                GLES20.GL_RGB, GLES20.GL_UNSIGNED_BYTE, buf
+            )
+            lutSize = size
+        }
+    }
+
     /** Tingkat blur 0..1 (seperti bukaan lensa). */
     @Volatile
     var blurStrength: Float = 0.6f
@@ -359,6 +460,16 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
     private var progPremult: Prog? = null
     private var progBlur: Prog? = null
     private var progSpiral: Prog? = null
+    private var progVar: Prog? = null
+    private var locVarImg = 0
+    private var locVarSharp = 0
+    private var locVarTexel = 0
+    private var locVarMaxR = 0
+    private var locMainVar = 0
+    private var locMainLut = 0
+    private var locMainLutInfo = 0
+    private var lutTex = 0
+    private var lutSize = 0
     private var locSpiralTex = 0
     private var locSpiralRadius = 0
     private var locMainTex = 0
@@ -610,34 +721,55 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
         gaussPass(r2, p2, true, feather)
         gaussPass(p2, r2, false, feather)
 
-        // 4) Latar tanpa warna subjek
-        target(p1)
-        GLES20.glUseProgram(premult.id)
-        bind2d(0, c.tex)
-        GLES20.glUniform1i(locPremultImg, 0)
-        bind2d(1, r2.tex)
-        GLES20.glUniform1i(locPremultMask, 1)
-        GLES20.glUniform1f(locPremultStrength, cineStrength)
-        GLES20.glUniform1f(locPremultLo, lo)
-        GLES20.glUniform1f(locPremultHi, hi)
-        GLES20.glUniformMatrix4fv(premult.uTexMatrix, 1, false, identity, 0)
-        drawQuad(premult, false)
+        if (depthOn) {
+            // 4-6) Bokeh variabel: radius blur tiap piksel mengikuti peta kedalaman
+            val variable = progVar
+            if (variable != null) {
+                target(p2)
+                GLES20.glUseProgram(variable.id)
+                GLES20.glUniformMatrix4fv(variable.uTexMatrix, 1, false, identity, 0)
+                bind2d(0, c.tex)
+                GLES20.glUniform1i(locVarImg, 0)
+                bind2d(1, r2.tex)
+                GLES20.glUniform1i(locVarSharp, 1)
+                GLES20.glUniform2f(locVarTexel, 1f / p2.w, 1f / p2.h)
+                GLES20.glUniform1f(locVarMaxR, 3f + 27f * strength)
+                drawQuad(variable, false)
 
-        // 5) Blur piringan (bokeh), radius mengikuti tingkat blur
-        val radiusPx = 3f + 27f * strength
-        target(p2)
-        GLES20.glUseProgram(spiral.id)
-        GLES20.glUniformMatrix4fv(spiral.uTexMatrix, 1, false, identity, 0)
-        bind2d(0, p1.tex)
-        GLES20.glUniform1i(locSpiralTex, 0)
-        GLES20.glUniform2f(locSpiralRadius, radiusPx / p1.w, radiusPx / p1.h)
-        drawQuad(spiral, false)
+                GLES20.glUseProgram(blur.id)
+                gaussPass(p2, p1, true, 1.0f)
+                gaussPass(p1, p2, false, 1.0f)
+            }
+        } else {
+            // 4) Latar tanpa warna subjek
+            target(p1)
+            GLES20.glUseProgram(premult.id)
+            bind2d(0, c.tex)
+            GLES20.glUniform1i(locPremultImg, 0)
+            bind2d(1, r2.tex)
+            GLES20.glUniform1i(locPremultMask, 1)
+            GLES20.glUniform1f(locPremultStrength, cineStrength)
+            GLES20.glUniform1f(locPremultLo, lo)
+            GLES20.glUniform1f(locPremultHi, hi)
+            GLES20.glUniformMatrix4fv(premult.uTexMatrix, 1, false, identity, 0)
+            drawQuad(premult, false)
 
-        // 6) Haluskan sisa bintik dari sampel spiral
-        GLES20.glUseProgram(blur.id)
-        val smooth = 1.0f + radiusPx / 8f
-        gaussPass(p2, p1, true, smooth)
-        gaussPass(p1, p2, false, smooth)
+            // 5) Blur piringan (bokeh), radius mengikuti tingkat blur
+            val radiusPx = 3f + 27f * strength
+            target(p2)
+            GLES20.glUseProgram(spiral.id)
+            GLES20.glUniformMatrix4fv(spiral.uTexMatrix, 1, false, identity, 0)
+            bind2d(0, p1.tex)
+            GLES20.glUniform1i(locSpiralTex, 0)
+            GLES20.glUniform2f(locSpiralRadius, radiusPx / p1.w, radiusPx / p1.h)
+            drawQuad(spiral, false)
+
+            // 6) Haluskan sisa bintik dari sampel spiral
+            GLES20.glUseProgram(blur.id)
+            val smooth = 1.0f + radiusPx / 8f
+            gaussPass(p2, p1, true, smooth)
+            gaussPass(p1, p2, false, smooth)
+        }
 
         // 7) Gambar untuk deteksi: sama dengan tampilan preview, tegak, ukuran kecil
         val usingSubject = subjectActive
@@ -1203,6 +1335,11 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             GLES20.glUniform1f(locMainStrength, cineStrength)
             GLES20.glUniform1i(locMainMode, mode)
             GLES20.glUniform1i(locMainCine, cineMode)
+            GLES20.glUniform1f(locMainVar, if (depthOn) 1f else 0f)
+            val lutOk = lutEnabled && lutSize > 1 && lutTex != 0
+            bind2d(3, if (lutOk) lutTex else 0)
+            GLES20.glUniform1i(locMainLut, 3)
+            GLES20.glUniform3f(locMainLutInfo, if (lutOk) 1f else 0f, lutSize.toFloat(), lutIntensity)
             GLES20.glUniformMatrix4fv(main.uTexMatrix, 1, false, matrices[index], 0)
 
             drawQuad(main, false)
@@ -1256,7 +1393,8 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             val premult = Prog(VERTEX_SHADER, PREMULT_FRAGMENT)
             val blur = Prog(VERTEX_SHADER, BLUR_FRAGMENT)
             val spiral = Prog(VERTEX_SHADER, SPIRAL_FRAGMENT)
-            if (spiral.id == 0 || main.id == 0 || copy.id == 0 || refine.id == 0 || premult.id == 0 || blur.id == 0) {
+            val variable = Prog(VERTEX_SHADER, VAR_BOKEH_FRAGMENT)
+            if (variable.id == 0 || spiral.id == 0 || main.id == 0 || copy.id == 0 || refine.id == 0 || premult.id == 0 || blur.id == 0) {
                 return false
             }
             progMain = main
@@ -1265,6 +1403,11 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             progPremult = premult
             progBlur = blur
             progSpiral = spiral
+            progVar = variable
+            locVarImg = variable.u("uImg")
+            locVarSharp = variable.u("uSharp")
+            locVarTexel = variable.u("uTexel")
+            locVarMaxR = variable.u("uMaxR")
             locSpiralTex = spiral.u("sTex2D")
             locSpiralRadius = spiral.u("uRadius")
             locMainTex = main.u("sTex")
@@ -1282,6 +1425,9 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             locPremultLo = premult.u("uLo")
             locPremultHi = premult.u("uHi")
             locMainLo = main.u("uLo")
+            locMainVar = main.u("uVar")
+            locMainLut = main.u("uLut")
+            locMainLutInfo = main.u("uLutInfo")
             locMainHi = main.u("uHi")
             locPremultImg = premult.u("uImg")
             locPremultMask = premult.u("uMaskR")
