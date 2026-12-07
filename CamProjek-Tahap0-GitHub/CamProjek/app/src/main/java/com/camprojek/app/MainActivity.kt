@@ -114,6 +114,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var blurLabel: TextView
     private lateinit var engineButton: TextView
     private var engineMode = 0
+    private var lutOn = false
+    private var lutLoaded = false
     private var blurPercent = 60
     private lateinit var modePhoto: TextView
     private lateinit var modeVideo: TextView
@@ -261,6 +263,11 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             }
         }
 
+    private val lutPicker =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) importLut(uri)
+        }
+
     private val audioPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (!granted) {
@@ -344,6 +351,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         gradeButton = topButton { toggleGrade() }
         qualityButton = topButton { cycleQuality() }
         stabButton = topButton { toggleStabilization() }
+        stabButton.setOnLongClickListener {
+            dumpCameraKeys()
+            true
+        }
         fpsButton = topButton { cycleFps() }
         glButton = topButton { toggleGl() }
         val topButtons = listOf(flashButton, timerButton, gridButton, gradeButton)
@@ -610,6 +621,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         gridButton.text = "Grid: ${if (gridOn) "Nyala" else "Mati"}"
         gradeButton.text = when {
             !gradeOn -> "Warna: Asli"
+            videoMode && logOn && lutOn && glOn -> "Warna: Log+LUT"
             videoMode && logOn -> "Warna: Log"
             else -> "Warna: iPhone"
         }
@@ -672,13 +684,29 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         if (recording != null) return
         if (videoMode) {
             // Video: iPhone -> Log -> Asli -> iPhone
+            // Video: Asli -> iPhone -> Log -> Log+LUT -> Asli
             when {
                 !gradeOn -> {
                     gradeOn = true
                     logOn = false
+                    lutOn = false
                 }
-                !logOn -> logOn = true
+                !logOn -> {
+                    logOn = true
+                    lutOn = false
+                }
+                !lutOn -> {
+                    if (lutLoaded) {
+                        lutOn = true
+                        glOn = true
+                    } else {
+                        Toast.makeText(this, "Pilih file LUT .cube dari penyimpanan HP", Toast.LENGTH_LONG).show()
+                        lutPicker.launch(arrayOf("*/*"))
+                        return
+                    }
+                }
                 else -> {
+                    lutOn = false
                     logOn = false
                     gradeOn = false
                 }
@@ -688,6 +716,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         } else {
             gradeOn = !gradeOn
             logOn = false
+            lutOn = false
             updateLabels()
         }
     }
@@ -698,6 +727,99 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         qualityChosen = qualityOptions[(index + 1) % qualityOptions.size]
         updateLabels()
         bindUseCases()
+    }
+
+    /** Membaca file LUT 3D (.cube) dan mengirimnya ke GPU. */
+    private fun importLut(uri: Uri) {
+        processExecutor.execute {
+            var size = 0
+            var data: FloatArray? = null
+            var idx = 0
+            var ok = true
+            try {
+                contentResolver.openInputStream(uri)?.bufferedReader()?.useLines { lines ->
+                    for (raw in lines) {
+                        val line = raw.trim()
+                        if (line.isEmpty() || line.startsWith("#")) continue
+                        if (line.startsWith("LUT_3D_SIZE")) {
+                            size = line.split(Regex("\\s+"))[1].toInt()
+                            data = FloatArray(size * size * size * 3)
+                            continue
+                        }
+                        if (line[0].isLetter()) continue
+                        val d = data ?: continue
+                        val parts = line.split(Regex("\\s+"))
+                        if (parts.size < 3 || idx + 3 > d.size) continue
+                        d[idx++] = parts[0].toFloat()
+                        d[idx++] = parts[1].toFloat()
+                        d[idx++] = parts[2].toFloat()
+                    }
+                }
+            } catch (e: Exception) {
+                ok = false
+            }
+            val d = data
+            if (!ok || d == null || size < 2 || idx != d.size) {
+                runOnUiThread {
+                    Toast.makeText(this, "File LUT tidak valid (butuh format .cube 3D)", Toast.LENGTH_LONG).show()
+                }
+                return@execute
+            }
+            // Susun ke tekstur: lebar N*N, tinggi N; posisi (x = biru*N + merah, y = hijau)
+            val out = ByteArray(size * size * size * 3)
+            for (b in 0 until size) {
+                for (g in 0 until size) {
+                    for (r in 0 until size) {
+                        val src = ((b * size + g) * size + r) * 3
+                        val dst = (g * size * size + b * size + r) * 3
+                        for (k in 0..2) {
+                            out[dst + k] = (d[src + k].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
+                        }
+                    }
+                }
+            }
+            glProcessor.setLut(out, size)
+            runOnUiThread {
+                lutLoaded = true
+                lutOn = true
+                glOn = true
+                gradeOn = true
+                logOn = true
+                updateLabels()
+                bindUseCases()
+                Toast.makeText(this, "LUT dimuat (ukuran $size)", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** Menyalin daftar kunci kamera milik vendor ke clipboard (untuk mencari kunci stabilisasi). */
+    private fun dumpCameraKeys() {
+        val cam = camera ?: return
+        try {
+            val id = Camera2CameraInfo.from(cam.cameraInfo).cameraId
+            val manager = getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+            val ch = manager.getCameraCharacteristics(id)
+            val sb = StringBuilder()
+            sb.append("Kamera ").append(id).append(' ')
+                .append(android.os.Build.MANUFACTURER).append(' ')
+                .append(android.os.Build.MODEL).append(" Android ")
+                .append(android.os.Build.VERSION.RELEASE).append('\n')
+            sb.append("== kunci permintaan (vendor) ==\n")
+            for (k in ch.availableCaptureRequestKeys) {
+                if (!k.name.startsWith("android.")) sb.append(k.name).append('\n')
+            }
+            sb.append("== karakteristik (vendor) ==\n")
+            for (k in ch.keys) {
+                if (!k.name.startsWith("android.")) sb.append(k.name).append('\n')
+            }
+            val modes = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            sb.append("== mode stabilisasi standar ==\n").append(modes?.joinToString(",") ?: "-").append('\n')
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("diagnosa kamera", sb.toString()))
+            Toast.makeText(this, "Diagnosa kamera disalin, tempel ke chat", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Diagnosa gagal: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun toggleGl() {
@@ -1016,6 +1138,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             cameraProvider.unbindAll()
             val boundCamera = if (videoMode && glOn) {
                 glProcessor.cinematic = cinematicOn
+                glProcessor.lutEnabled = gradeOn && logOn && lutOn
                 glProcessor.blurStrength = blurPercent / 100f
                 glProcessor.engine = engineMode
                 glProcessor.onNote = { note ->
