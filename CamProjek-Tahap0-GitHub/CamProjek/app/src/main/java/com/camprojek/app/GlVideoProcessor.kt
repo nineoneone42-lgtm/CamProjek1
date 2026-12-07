@@ -147,9 +147,11 @@ float cocAt(vec2 t) {
 }
 
 void main() {
-    float r0 = cocAt(vTexCoord) * uMaxR;
-    vec3 acc = texture2D(uImg, vTexCoord).rgb;
-    float wsum = 1.0;
+    float coc0 = cocAt(vTexCoord);
+    float r0 = coc0 * uMaxR;
+    float wC = mix(1.0, 0.08, smoothstep(0.1, 0.6, coc0));
+    vec3 acc = texture2D(uImg, vTexCoord).rgb * wC;
+    float wsum = wC;
     float ang = 0.0;
     for (int i = 1; i <= 40; i++) {
         float rr = sqrt(float(i) / 40.0);
@@ -158,7 +160,7 @@ void main() {
         vec2 t = vTexCoord + vec2(cos(ang), sin(ang)) * dist * uTexel;
         float rs = cocAt(t) * uMaxR;
         float inMine = 1.0 - smoothstep(r0 - 1.0, r0 + 1.0, dist);
-        float reach = max(smoothstep(dist - 1.0, dist + 1.0, rs), 0.03);
+        float reach = max(smoothstep(dist - 1.0, dist + 1.0, rs), 0.12);
         float w = inMine * reach;
         acc += texture2D(uImg, t).rgb * w;
         wsum += w;
@@ -189,6 +191,7 @@ precision highp float;
 varying vec2 vTexCoord;
 uniform samplerExternalOES sTex;
 uniform sampler2D uBlur;
+uniform sampler2D uBlurFull;
 uniform sampler2D uMaskR;
 uniform float uStrength;
 uniform float uLo;
@@ -235,8 +238,9 @@ void main() {
             c = mix(c, bgv, clamp((1.0 - m) * 3.0, 0.0, 1.0));
         } else {
             vec4 p = texture2D(uBlur, vTexCoord);
-            float k = smoothstep(0.02, 0.15, p.a);
-            vec3 bg = mix(c, p.rgb / max(p.a, 0.02), k);
+            float k = smoothstep(0.05, 0.35, p.a);
+            vec3 full = texture2D(uBlurFull, vTexCoord).rgb;
+            vec3 bg = mix(full, p.rgb / max(p.a, 0.02), k);
             c = mix(bg, c, m);
         }
     }
@@ -466,6 +470,7 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
     private var locVarTexel = 0
     private var locVarMaxR = 0
     private var locMainVar = 0
+    private var locMainBlurFull = 0
     private var locMainLut = 0
     private var locMainLutInfo = 0
     private var lutTex = 0
@@ -507,6 +512,7 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
     private var fboR2: Fbo? = null  // masker final (dihaluskan dua kali)
     private var fboP1: Fbo? = null  // latar (premult) + hasil blur
     private var fboP2: Fbo? = null
+    private var fboP3: Fbo? = null  // blur seluruh frame, cadangan untuk celah sempit
     private var maskFbo: Fbo? = null
     private var maskTex = 0
     private var segmenter: Segmenter? = null
@@ -571,6 +577,7 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             deleteFbo(fboR2)
             deleteFbo(fboP1)
             deleteFbo(fboP2)
+            deleteFbo(fboP3)
             val rw = maxOf(64, size.width / 3)
             val rh = maxOf(64, size.height / 3)
             fboC = createFbo(rw, rh)
@@ -578,6 +585,7 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             fboR2 = createFbo(rw, rh)
             fboP1 = createFbo(rw, rh)
             fboP2 = createFbo(rw, rh)
+            fboP3 = createFbo(rw, rh)
 
             val st = SurfaceTexture(oesTexture)
             st.setDefaultBufferSize(size.width, size.height)
@@ -680,8 +688,8 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
         val p2 = fboP2 ?: return
         val strength = blurStrength.coerceIn(0f, 1f)
         val depthOn = depthEngineOn()
-        val lo = if (depthOn) 0.02f else 0.30f
-        val hi = if (depthOn) 0.98f else 0.70f
+        val lo = if (depthOn) 0.02f else 0.40f
+        val hi = if (depthOn) 0.98f else 0.62f
 
         Matrix.invertM(maskInv, 0, previewMatrix, 0)
 
@@ -769,6 +777,20 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             val smooth = 1.0f + radiusPx / 8f
             gaussPass(p2, p1, true, smooth)
             gaussPass(p1, p2, false, smooth)
+
+            // 6b) Blur seluruh frame (tanpa masker): dipakai di celah sempit yang tak punya cukup latar
+            val full = fboP3
+            if (full != null) {
+                target(full)
+                GLES20.glUseProgram(spiral.id)
+                bind2d(0, c.tex)
+                GLES20.glUniform1i(locSpiralTex, 0)
+                GLES20.glUniform2f(locSpiralRadius, radiusPx / c.w, radiusPx / c.h)
+                drawQuad(spiral, false)
+                GLES20.glUseProgram(blur.id)
+                gaussPass(full, p1, true, smooth)
+                gaussPass(p1, full, false, smooth)
+            }
         }
 
         // 7) Gambar untuk deteksi: sama dengan tampilan preview, tegak, ukuran kecil
@@ -1110,7 +1132,7 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             val buf = mask.buffer
             buf.rewind()
             val values = FloatArray(n) { buf.getFloat() }
-            applyMask(values, w, h, 0.015f)
+            applyMask(values, w, h, 0.006f)
         } catch (t: Throwable) {
             // lewati masker ini
         } finally {
@@ -1142,8 +1164,8 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, w, h, 0,
             GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, out
         )
-        val target = if (cover.toFloat() / n > minCover) 1f else 0f
-        cineStrength += (target - cineStrength) * 0.3f
+        val goal = if (cover.toFloat() / n > minCover) 1f else 0f
+        cineStrength += (goal - cineStrength) * (if (goal > cineStrength) 0.3f else 0.05f)
     }
 
     // ------------------------------------------------------------------
@@ -1330,10 +1352,12 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             GLES20.glUniform1i(locMainBlur, 1)
             bind2d(2, fboR2?.tex ?: 0)
             GLES20.glUniform1i(locMainMaskR, 2)
-            GLES20.glUniform1f(locMainLo, if (depthOn) 0.02f else 0.30f)
-            GLES20.glUniform1f(locMainHi, if (depthOn) 0.98f else 0.70f)
+            GLES20.glUniform1f(locMainLo, if (depthOn) 0.02f else 0.40f)
+            GLES20.glUniform1f(locMainHi, if (depthOn) 0.98f else 0.62f)
             GLES20.glUniform1f(locMainStrength, cineStrength)
             GLES20.glUniform1i(locMainMode, mode)
+            bind2d(4, fboP3?.tex ?: 0)
+            GLES20.glUniform1i(locMainBlurFull, 4)
             GLES20.glUniform1i(locMainCine, cineMode)
             GLES20.glUniform1f(locMainVar, if (depthOn) 1f else 0f)
             val lutOk = lutEnabled && lutSize > 1 && lutTex != 0
@@ -1426,6 +1450,7 @@ class GlVideoProcessor(private val appContext: Context) : SurfaceProcessor, Surf
             locPremultHi = premult.u("uHi")
             locMainLo = main.u("uLo")
             locMainVar = main.u("uVar")
+            locMainBlurFull = main.u("uBlurFull")
             locMainLut = main.u("uLut")
             locMainLutInfo = main.u("uLutInfo")
             locMainHi = main.u("uHi")
